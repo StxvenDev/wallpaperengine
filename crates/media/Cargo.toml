@@ -7,5 +7,10 @@ edition.workspace = true
 image.workspace = true
 thiserror.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+gstreamer = "0.24"
+gstreamer-app = "0.24"
+gstreamer-video = "0.24"
+
 [lints]
 workspace = true

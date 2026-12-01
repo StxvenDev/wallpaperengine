@@ -6,6 +6,11 @@ pub use activity::SystemActivity;
 pub use activity::system_activity;
 
 #[cfg(windows)]
+mod tray;
+#[cfg(windows)]
+pub use tray::{Tray, TrayAction};
+
+#[cfg(windows)]
 mod monitors;
 #[cfg(windows)]
 mod windows;
@@ -57,6 +62,11 @@ impl DesktopGeometry {
 pub fn enumerate_monitors() -> Result<Vec<DesktopMonitor>, PlatformError> {
     monitors::enumerate()
 }
+
+#[cfg(windows)]
+mod autostart;
+#[cfg(windows)]
+pub use autostart::set_autostart;
 
 #[cfg(test)]
 mod tests {

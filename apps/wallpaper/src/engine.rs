@@ -476,6 +476,10 @@ impl Engine {
         Ok(())
     }
 
+    pub(crate) fn is_ready(&self) -> bool {
+        self.startup_deadline.is_none() && !self.recovering
+    }
+
     pub(crate) fn deadline(&self) -> Option<Instant> {
         self.next_check
             .into_iter()

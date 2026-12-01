@@ -256,7 +256,7 @@ impl Controller {
             );
         }
         // Un fallo al guardar descarta solo el candidato. La escena anterior sigue siendo propiedad del controlador.
-        next.save(path)?;
+        save_preferences(&self.config, &next, path)?;
         if rebuild {
             self.desktop = candidate;
         }
@@ -290,6 +290,23 @@ impl Controller {
             events.exit();
         }
     }
+}
+
+/// Mantiene el acceso directo de Windows de acuerdo con el último JSON guardado.
+fn save_preferences(previous: &Config, next: &Config, path: &Path) -> Result<()> {
+    let changed = previous.autostart != next.autostart;
+    if changed {
+        wallpaper_platform::set_autostart(next.autostart)?;
+    }
+    if let Err(error) = next.save(path) {
+        if changed && let Err(rollback) = wallpaper_platform::set_autostart(previous.autostart) {
+            return Err(error.context(format!(
+                "Tampoco se pudo restaurar el ajuste de Inicio: {rollback:#}"
+            )));
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 impl ApplicationHandler<Signal> for Controller {

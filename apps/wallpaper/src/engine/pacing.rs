@@ -6,9 +6,48 @@ pub(crate) struct FrameSchedule {
     last: Option<Instant>,
     pending: Option<Instant>,
     queued: bool,
+    layout_presented: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FramePixels {
+    Retained,
+    Latest,
 }
 
 impl FrameSchedule {
+    pub(crate) fn layout_changed(&mut self, now: Instant) {
+        self.layout_presented = false;
+        self.request(now);
+    }
+
+    pub(crate) fn presented(&mut self) {
+        self.layout_presented = true;
+    }
+
+    pub(crate) fn can_draw(&self, blocked: bool) -> bool {
+        !blocked || !self.layout_presented
+    }
+
+    pub(crate) fn begin_draw(
+        &mut self,
+        now: Instant,
+        interval: Duration,
+        blocked: bool,
+        needs_upload: bool,
+    ) -> Option<FramePixels> {
+        if !self.can_draw(blocked) {
+            self.queued = false;
+            return None;
+        }
+        self.begin(now, interval)
+            .then_some(if needs_upload && !blocked {
+                FramePixels::Latest
+            } else {
+                FramePixels::Retained
+            })
+    }
+
     pub(crate) fn request(&mut self, when: Instant) {
         self.pending.get_or_insert(when);
     }
@@ -32,7 +71,7 @@ impl FrameSchedule {
         false
     }
 
-    pub(crate) fn begin(&mut self, now: Instant, interval: Duration) -> bool {
+    fn begin(&mut self, now: Instant, interval: Duration) -> bool {
         self.queued = false;
         self.request(now);
         if self.deadline(interval).is_some_and(|due| now >= due) {
@@ -94,5 +133,39 @@ mod tests {
             }
         }
         assert_eq!(presented, (0..=100).step_by(10).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn changed_layout_draws_retained_pixels_once_while_blocked() {
+        let mut schedule = FrameSchedule::default();
+        let interval = Duration::from_millis(30);
+        let start = Instant::now();
+        assert_eq!(
+            schedule.begin_draw(start, interval, false, false),
+            Some(FramePixels::Retained)
+        );
+        schedule.presented();
+
+        // Al tapar una salida, winit aún puede entregar un evento que ya había encolado.
+        let now = start + interval;
+        schedule.request(now);
+        assert!(schedule.queue(now, interval));
+        assert_eq!(schedule.begin_draw(now, interval, true, true), None);
+        schedule.layout_changed(now);
+        assert!(schedule.can_draw(true) && schedule.queue(now, interval));
+        assert_eq!(
+            schedule.begin_draw(now, interval, true, true),
+            Some(FramePixels::Retained)
+        );
+        schedule.presented();
+        assert!(!schedule.can_draw(true));
+        assert_eq!(
+            schedule.begin_draw(now + interval, interval, true, true),
+            None
+        );
+        assert_eq!(
+            schedule.begin_draw(now + interval, interval, false, true),
+            Some(FramePixels::Latest)
+        );
     }
 }

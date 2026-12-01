@@ -13,6 +13,7 @@ use std::{
 };
 use wallpaper_core::{Config, Layout, config_path};
 use wallpaper_media::Playback;
+use wallpaper_platform::{Tray, TrayAction};
 use wallpaper_ui::{Action, Settings};
 use winit::{
     application::ApplicationHandler,
@@ -23,10 +24,6 @@ use winit::{
 };
 
 const MONITOR_INTERVAL: Duration = Duration::from_secs(3);
-
-pub(crate) enum Signal {
-    Exit,
-}
 
 fn desktop_choice(config: &Config) -> Option<Choice> {
     match config.layout {
@@ -84,6 +81,9 @@ fn monitor_choices() -> Result<Vec<(String, String)>> {
 
 struct Controller {
     managed: bool,
+    tray: Option<Tray>,
+    manual_paused: bool,
+    active_choice: Option<Choice>,
     config: Config,
     path: Option<PathBuf>,
     desktop: Option<Engine>,
@@ -100,6 +100,9 @@ impl Controller {
     fn new(command: Command) -> Result<Self> {
         let mut app = Self {
             managed: false,
+            tray: None,
+            manual_paused: false,
+            active_choice: None,
             config: Config::default(),
             path: None,
             desktop: None,
@@ -113,43 +116,24 @@ impl Controller {
         };
         match command {
             Command::Run(choice @ Choice::Preview(_)) => app.preview = Some(Engine::new(choice)?),
-            Command::Run(choice) => app.desktop = Some(Engine::new(choice)?),
+            Command::Run(choice) => {
+                app.desktop = Some(Engine::new(choice.clone())?);
+                app.active_choice = Some(choice);
+            }
             Command::Library | Command::Background => {
                 app.managed = true;
                 app.show_on_start = matches!(command, Command::Library);
-                let loaded = config_path().and_then(|path| {
-                    app.path = Some(path.clone());
-                    Config::load(&path)
-                });
-                match loaded {
-                    Ok(config) => {
-                        app.initial_message = missing_files(&config);
-                        // Los JSON editados fuera de la aplicación también deben permitir quitar una asignación huérfana.
-                        app.config = config;
-                        let assigned: Vec<_> = app
-                            .config
-                            .assignments
-                            .values()
-                            .chain(app.config.span.iter())
-                            .cloned()
-                            .collect();
-                        for file in assigned {
-                            app.config.add(file);
+                app.load_catalog();
+                if let Some(choice) = desktop_choice(&app.config) {
+                    match Engine::new(choice.clone()) {
+                        Ok(engine) => {
+                            app.active_choice = Some(choice);
+                            app.desktop = Some(engine);
                         }
-                        if let Some(choice) = desktop_choice(&app.config) {
-                            match Engine::new(choice) {
-                                Ok(engine) => app.desktop = Some(engine),
-                                Err(error) => {
-                                    app.initial_message =
-                                        Some(format!("No se pudo restaurar el fondo: {error:#}"))
-                                }
-                            }
+                        Err(error) => {
+                            app.initial_message =
+                                Some(format!("No se pudo restaurar el fondo: {error:#}"))
                         }
-                    }
-                    Err(error) => {
-                        app.initial_message = Some(format!(
-                            "No se pudo cargar la configuración: {error:#}. Se muestran valores iniciales. Aplicar cambios guardará una configuración nueva."
-                        ))
                     }
                 }
                 app.show_on_start |= app.initial_message.is_some() || app.desktop.is_none();
@@ -161,11 +145,41 @@ impl Controller {
         Ok(app)
     }
 
+    fn load_catalog(&mut self) {
+        let result = config_path().and_then(|path| {
+            self.path = Some(path.clone());
+            Config::load(&path)
+        });
+        match result {
+            Ok(mut config) => {
+                self.initial_message = missing_files(&config);
+                let assigned: Vec<_> = config
+                    .assignments
+                    .values()
+                    .chain(config.span.iter())
+                    .cloned()
+                    .collect();
+                for file in assigned {
+                    config.add(file);
+                }
+                self.config = config;
+            }
+            Err(error) => {
+                self.initial_message = Some(format!(
+                    "No se pudo cargar la configuración: {error:#}. Se muestran valores iniciales. Aplicar cambios guardará una configuración nueva."
+                ))
+            }
+        }
+    }
+
     fn show_settings(&mut self, events: &ActiveEventLoop) -> Result<()> {
         if let Some(settings) = &self.settings {
             settings.window.set_visible(true);
             settings.window.focus_window();
             return Ok(());
+        }
+        if !self.managed && self.path.is_none() {
+            self.load_catalog();
         }
         let monitors = monitor_choices();
         let attributes = Window::default_attributes()
@@ -183,7 +197,7 @@ impl Controller {
         };
         let mut settings =
             pollster::block_on(Settings::new(window.clone(), self.config.clone(), list))?;
-        if let Some(warning) = warning {
+        if let Some(warning) = self.initial_message.take().or(warning) {
             settings.set_status(warning);
         }
         window.set_visible(true);
@@ -194,7 +208,7 @@ impl Controller {
     }
 
     fn report(&mut self, events: &ActiveEventLoop, error: anyhow::Error) {
-        if self.managed {
+        if self.managed || self.settings.is_some() {
             eprintln!("{error:#}");
             match self.show_settings(events) {
                 Ok(()) => {
@@ -226,7 +240,7 @@ impl Controller {
         }
         let previous_files = referenced_files(&self.config);
         let desired = desktop_choice(&next);
-        let rebuild = self.desktop.is_none() || desired != desktop_choice(&self.config);
+        let rebuild = self.desktop.is_none() || desired != self.active_choice;
         // Engine::new valida los medios de la escena que va a abrir.
         let playing: BTreeSet<&Path> = if rebuild {
             match &desired {
@@ -244,11 +258,12 @@ impl Controller {
             }
         }
         let mut candidate = if rebuild {
-            desired.map(Engine::new).transpose()?
+            desired.clone().map(Engine::new).transpose()?
         } else {
             None
         };
         if let Some(engine) = &mut candidate {
+            engine.set_paused(self.manual_paused, Instant::now())?;
             engine.sync(events)?;
             ensure!(
                 engine.is_ready(),
@@ -259,6 +274,7 @@ impl Controller {
         save_preferences(&self.config, &next, path)?;
         if rebuild {
             self.desktop = candidate;
+            self.active_choice = desired;
         }
         self.config = next;
         Ok(())
@@ -274,6 +290,7 @@ impl Controller {
             }
             Action::Preview(file) => {
                 let result = Engine::new(Choice::Preview(file)).and_then(|mut engine| {
+                    engine.set_paused(self.manual_paused, Instant::now())?;
                     engine.sync(events)?;
                     self.preview = Some(engine);
                     Ok(())
@@ -286,8 +303,33 @@ impl Controller {
     }
 
     fn exit_if_idle(&self, events: &ActiveEventLoop) {
-        if self.desktop.is_none() && self.preview.is_none() && self.settings.is_none() {
+        if !self.managed
+            && self.desktop.is_none()
+            && self.preview.is_none()
+            && self.settings.is_none()
+        {
             events.exit();
+        }
+    }
+
+    fn toggle_pause(&mut self, events: &ActiveEventLoop) {
+        self.manual_paused = !self.manual_paused;
+        if let Some(tray) = &mut self.tray {
+            tray.set_paused(self.manual_paused);
+        }
+        let now = Instant::now();
+        for is_preview in [false, true] {
+            let slot = if is_preview {
+                &mut self.preview
+            } else {
+                &mut self.desktop
+            };
+            if let Some(engine) = slot
+                && let Err(error) = engine.set_paused(self.manual_paused, now)
+            {
+                *slot = None;
+                self.report(events, error);
+            }
         }
     }
 }
@@ -309,7 +351,7 @@ fn save_preferences(previous: &Config, next: &Config, path: &Path) -> Result<()>
     Ok(())
 }
 
-impl ApplicationHandler<Signal> for Controller {
+impl ApplicationHandler<TrayAction> for Controller {
     fn resumed(&mut self, events: &ActiveEventLoop) {
         if self.initialized {
             return;
@@ -320,11 +362,6 @@ impl ApplicationHandler<Signal> for Controller {
                 self.error = Some(error);
                 events.exit();
                 return;
-            }
-            if let (Some(settings), Some(message)) =
-                (&mut self.settings, self.initial_message.take())
-            {
-                settings.set_status(message);
             }
         }
         for is_preview in [false, true] {
@@ -343,9 +380,15 @@ impl ApplicationHandler<Signal> for Controller {
         }
     }
 
-    fn user_event(&mut self, events: &ActiveEventLoop, signal: Signal) {
+    fn user_event(&mut self, events: &ActiveEventLoop, signal: TrayAction) {
         match signal {
-            Signal::Exit => events.exit(),
+            TrayAction::Exit => events.exit(),
+            TrayAction::TogglePause => self.toggle_pause(events),
+            TrayAction::Settings => {
+                if let Err(error) = self.show_settings(events) {
+                    eprintln!("No se pudieron abrir los ajustes: {error:#}");
+                }
+            }
         }
     }
 
@@ -368,7 +411,7 @@ impl ApplicationHandler<Signal> for Controller {
                         self.settings = None;
                         self.refresh_monitors = None;
                         eprintln!("No se pudieron dibujar los ajustes: {error:#}");
-                        if self.desktop.is_none() && self.preview.is_none() {
+                        if self.tray.is_none() && self.desktop.is_none() && self.preview.is_none() {
                             self.error = Some(error);
                             events.exit();
                         }
@@ -388,7 +431,11 @@ impl ApplicationHandler<Signal> for Controller {
                 match engine.window_event(id, &event) {
                     Ok(true) => {
                         *slot = None;
-                        self.exit_if_idle(events);
+                        if !is_preview && !self.managed {
+                            events.exit();
+                        } else {
+                            self.exit_if_idle(events);
+                        }
                         return;
                     }
                     Err(error) => {
@@ -444,10 +491,16 @@ impl ApplicationHandler<Signal> for Controller {
 
 pub fn run(command: Command) -> Result<()> {
     let mut app = Controller::new(command)?;
-    let events = EventLoop::<Signal>::with_user_event().build()?;
+    let events = EventLoop::<TrayAction>::with_user_event().build()?;
     let proxy = events.create_proxy();
+    if app.managed || app.desktop.is_some() {
+        let tray_proxy = proxy.clone();
+        app.tray = Some(Tray::new(move |action| {
+            let _ = tray_proxy.send_event(action);
+        })?);
+    }
     ctrlc::set_handler(move || {
-        let _ = proxy.send_event(Signal::Exit);
+        let _ = proxy.send_event(TrayAction::Exit);
     })?;
     events.run_app(&mut app)?;
     app.error.map_or(Ok(()), Err)

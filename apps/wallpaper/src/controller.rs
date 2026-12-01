@@ -357,12 +357,12 @@ impl ApplicationHandler<TrayAction> for Controller {
             return;
         }
         self.initialized = true;
-        if self.show_on_start {
-            if let Err(error) = self.show_settings(events) {
-                self.error = Some(error);
-                events.exit();
-                return;
-            }
+        if self.show_on_start
+            && let Err(error) = self.show_settings(events)
+        {
+            self.error = Some(error);
+            events.exit();
+            return;
         }
         for is_preview in [false, true] {
             let slot = if is_preview {

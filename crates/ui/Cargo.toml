@@ -3,5 +3,18 @@ name = "wallpaper-ui"
 version.workspace = true
 edition.workspace = true
 
+[dependencies]
+anyhow.workspace = true
+image.workspace = true
+egui = "0.31"
+egui-wgpu = "0.31"
+egui-winit = { version = "0.31", default-features = false }
+rfd = "0.15"
+wallpaper-core = { path = "../core" }
+winit.workspace = true
+
+[dev-dependencies]
+pollster = "0.4"
+
 [lints]
 workspace = true

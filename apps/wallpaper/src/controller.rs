@@ -359,6 +359,7 @@ impl Controller {
 }
 
 fn configure_engine(engine: &mut Engine, config: &Config) -> Result<()> {
+    engine.set_limits(config.fps, config.quality)?;
     engine.set_auto_pause(config.pause_fullscreen, config.low_battery)
 }
 

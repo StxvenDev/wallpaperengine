@@ -1,3 +1,5 @@
+mod pacing;
+use self::pacing::FrameSchedule;
 use crate::selection::Choice;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -138,9 +140,9 @@ struct Output {
     hwnd: isize,
     target: Target,
     host: Option<DesktopHost>,
-    retry_draw: Option<Instant>,
+    schedule: FrameSchedule,
+    needs_upload: bool,
     auto_blocked: bool,
-    missed_frame: bool,
     presented: bool,
 }
 
@@ -150,6 +152,7 @@ impl Output {
         target: Target,
         host: Option<DesktopHost>,
         playback: &Playback,
+        quality: u32,
     ) -> Result<Self> {
         let desktop = host.is_some();
         let size = target.bounds.map_or(PhysicalSize::new(960, 540), |b| {
@@ -174,28 +177,32 @@ impl Output {
             // SAFETY: la ventana winit vive en este hilo y conserva el HWND.
             unsafe { host.attach_at(hwnd, bounds)? };
         }
-        let mut renderer =
-            match pollster::block_on(Renderer::new(window.clone(), playback.current_frame())) {
-                Ok(renderer) => renderer,
-                Err(_) if host.is_some_and(|h| !h.is_attached(hwnd)) => {
-                    return Err(PlatformError::HostUnavailable.into());
-                }
-                Err(error) => return Err(error.context("No se pudo abrir la superficie gráfica")),
-            };
+        let mut renderer = match pollster::block_on(Renderer::new_with_quality(
+            window.clone(),
+            playback.current_frame(),
+            quality,
+        )) {
+            Ok(renderer) => renderer,
+            Err(_) if host.is_some_and(|h| !h.is_attached(hwnd)) => {
+                return Err(PlatformError::HostUnavailable.into());
+            }
+            Err(error) => return Err(error.context("No se pudo abrir la superficie gráfica")),
+        };
         renderer.set_viewport(target.viewport);
         if !desktop {
             window.set_visible(true);
         }
-        window.request_redraw();
+        let mut schedule = FrameSchedule::default();
+        schedule.request(Instant::now());
         Ok(Self {
             renderer,
             window,
             hwnd,
             target,
             host,
-            retry_draw: None,
+            schedule,
+            needs_upload: false,
             auto_blocked: false,
-            missed_frame: false,
             presented: false,
         })
     }
@@ -204,19 +211,15 @@ impl Output {
         window_alive(self.hwnd) && self.host.is_none_or(|h| h.is_attached(self.hwnd))
     }
 
-    fn redraw_layout(&mut self) {
-        self.presented = false;
-        self.window.request_redraw();
+    fn can_draw(&self) -> bool {
+        !self.auto_blocked || !self.presented
     }
 
-    fn receive_frame(&mut self, frame: &image::RgbaImage) -> Result<()> {
-        if self.auto_blocked {
-            self.missed_frame = true;
-        } else {
-            self.renderer.update_frame(frame)?;
-            self.window.request_redraw();
+    fn mark_upload(&mut self, now: Instant) {
+        self.needs_upload = true;
+        if !self.auto_blocked {
+            self.schedule.request(now);
         }
-        Ok(())
     }
 }
 
@@ -229,6 +232,8 @@ pub(crate) struct Engine {
     startup_deadline: Option<Instant>,
     recovering: bool,
     missing: BTreeSet<String>,
+    interval: Duration,
+    quality: u32,
     pause: PausePolicy,
     next_activity: Option<Instant>,
 }
@@ -266,9 +271,12 @@ impl Engine {
             startup_deadline: Some(now + STARTUP_WAIT),
             recovering: false,
             missing: BTreeSet::new(),
+            interval: Duration::ZERO,
+            quality: 100,
             pause: PausePolicy::default(),
             next_activity: None,
         };
+        engine.set_limits(30, 100)?;
         engine.set_auto_pause(true, Some(20))?;
         Ok(engine)
     }
@@ -343,12 +351,12 @@ impl Engine {
                 if out.target.viewport != target.viewport {
                     out.renderer.set_viewport(target.viewport);
                     out.target.viewport = target.viewport;
-                    out.redraw_layout();
+                    out.schedule.request(Instant::now());
                 }
             } else {
                 let playback = &self.tracks[target.track];
                 self.outputs
-                    .push(Output::open(events, target, host, playback)?);
+                    .push(Output::open(events, target, host, playback, self.quality)?);
             }
         }
         Ok(())
@@ -386,29 +394,39 @@ impl Engine {
     fn apply_pause(&mut self, now: Instant) -> Result<()> {
         for out in &mut self.outputs {
             let blocked = self.pause.blocks_animation(&out.target);
-            if out.auto_blocked != blocked {
-                if blocked {
-                    out.retry_draw = out
-                        .retry_draw
-                        .filter(|_| !out.presented)
-                        .map(|_| now + HOST_CHECK);
-                } else {
-                    // Solo una fuente que avanzó en otras salidas necesita una nueva textura.
-                    if out.missed_frame {
-                        out.renderer
-                            .update_frame(self.tracks[out.target.track].current_frame())?;
-                        out.missed_frame = false;
-                    }
-                    out.window.request_redraw();
-                }
-                out.auto_blocked = blocked;
+            if out.auto_blocked && !blocked {
+                // Una solicitud anterior puede haber quedado suprimida por la cobertura.
+                // El evento pasa por el mismo límite de FPS que cualquier otro dibujo.
+                out.schedule.request(now);
+                out.window.request_redraw();
             }
+            out.auto_blocked = blocked;
         }
         for (i, track) in self.tracks.iter_mut().enumerate() {
             let paused = self
                 .pause
                 .pauses_track(i, self.outputs.iter().map(|out| &out.target));
             track.set_paused(paused, now)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_limits(&mut self, fps: u32, quality: u32) -> Result<()> {
+        ensure!(
+            (1..=120).contains(&fps),
+            "El límite de FPS debe estar entre 1 y 120"
+        );
+        ensure!(
+            (25..=100).contains(&quality),
+            "La calidad debe estar entre 25 y 100 %"
+        );
+        self.interval = Duration::from_nanos(1_000_000_000_u64.div_ceil(u64::from(fps)));
+        if self.quality != quality {
+            self.quality = quality;
+            let now = Instant::now();
+            for out in &mut self.outputs {
+                out.mark_upload(now);
+            }
         }
         Ok(())
     }
@@ -429,28 +447,38 @@ impl Engine {
             }
             WindowEvent::Resized(size) => {
                 out.renderer.resize(*size);
-                out.redraw_layout();
+                out.schedule.request(Instant::now());
             }
-            WindowEvent::RedrawRequested if out.auto_blocked && out.presented => {}
-            WindowEvent::RedrawRequested => match out.renderer.render() {
-                Ok(FrameStatus::Retry) => {
-                    let delay = if out.auto_blocked {
-                        HOST_CHECK
-                    } else {
-                        Duration::from_millis(80)
-                    };
-                    out.retry_draw = Some(Instant::now() + delay);
+            WindowEvent::RedrawRequested if !out.can_draw() => {}
+            WindowEvent::RedrawRequested => {
+                if !out.schedule.begin(Instant::now(), self.interval) {
+                    return Ok(false);
                 }
-                Ok(status) => {
-                    out.presented = status == FrameStatus::Presented;
-                    out.retry_draw = None;
+                if out.needs_upload && !out.auto_blocked {
+                    out.renderer.update_frame_with_quality(
+                        self.tracks[out.target.track].current_frame(),
+                        self.quality,
+                    )?;
+                    out.needs_upload = false;
                 }
-                Err(_) if !out.still_attached() => {
-                    self.outputs.remove(index);
-                    self.next_check = Some(Instant::now());
+                match out.renderer.render() {
+                    Ok(FrameStatus::Retry) => {
+                        let delay = if out.auto_blocked {
+                            HOST_CHECK
+                        } else {
+                            Duration::from_millis(80)
+                        };
+                        out.schedule.request(Instant::now() + delay);
+                    }
+                    Ok(FrameStatus::Presented) => out.presented = true,
+                    Ok(FrameStatus::Suspended) => {}
+                    Err(_) if !out.still_attached() => {
+                        self.outputs.remove(index);
+                        self.next_check = Some(Instant::now());
+                    }
+                    Err(error) => return Err(error),
                 }
-                Err(error) => return Err(error),
-            },
+            }
             _ => {}
         }
         Ok(false)
@@ -463,13 +491,12 @@ impl Engine {
         for (i, track) in self.tracks.iter_mut().enumerate() {
             if track.poll(now)? {
                 for out in self.outputs.iter_mut().filter(|out| out.target.track == i) {
-                    out.receive_frame(track.current_frame())?;
+                    out.mark_upload(now);
                 }
             }
         }
         for out in &mut self.outputs {
-            if out.retry_draw.is_some_and(|next| now >= next) {
-                out.retry_draw = None;
+            if out.can_draw() && out.schedule.queue(now, self.interval) {
                 out.window.request_redraw();
             }
         }
@@ -483,7 +510,12 @@ impl Engine {
     pub(crate) fn deadline(&self) -> Option<Instant> {
         self.next_check
             .into_iter()
-            .chain(self.outputs.iter().filter_map(|out| out.retry_draw))
+            .chain(
+                self.outputs
+                    .iter()
+                    .filter(|out| out.can_draw())
+                    .filter_map(|out| out.schedule.deadline(self.interval)),
+            )
             .chain(self.tracks.iter().filter_map(Playback::next_deadline))
             .min()
     }

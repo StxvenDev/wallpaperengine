@@ -30,6 +30,7 @@ impl VideoPlayback {
             gst::glib::filename_to_uri(std::path::absolute(path)?, None).map_err(video_error)?;
         let caps = gst::Caps::builder("video/x-raw")
             .field("format", "RGBA")
+            .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
             .build();
         let sink = AppSink::builder()
             .caps(&caps)

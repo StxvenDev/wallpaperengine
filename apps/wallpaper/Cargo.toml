@@ -7,6 +7,8 @@ edition.workspace = true
 anyhow.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+wallpaper-core = { path = "../../crates/core" }
+wallpaper-ui = { path = "../../crates/ui" }
 wallpaper-media = { path = "../../crates/media" }
 wallpaper-render = { path = "../../crates/render" }
 wallpaper-platform = { path = "../../crates/platform" }

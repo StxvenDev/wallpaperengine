@@ -66,7 +66,10 @@ mod tests {
         let source = RgbaImage::new(1, 17);
         assert_eq!(texture_pixels(&source, 25, 8)?.dimensions(), (1, 4));
         assert_eq!(texture_pixels(&source, 100, 8)?.dimensions(), (1, 8));
-        assert_eq!(texture_pixels(&RgbaImage::new(24, 12), 100, 8)?.dimensions(), (8, 4));
+        assert_eq!(
+            texture_pixels(&RgbaImage::new(24, 12), 100, 8)?.dimensions(),
+            (8, 4)
+        );
         assert!(texture_pixels(&source, 100, 0).is_err());
         assert!(texture_pixels(&source, 0, 8).is_err());
         Ok(())

@@ -529,9 +529,11 @@ pub fn run(command: Command) -> Result<()> {
             let _ = tray_proxy.send_event(action);
         })?);
     }
-    ctrlc::set_handler(move || {
-        let _ = proxy.send_event(TrayAction::Exit);
-    })?;
+    if wallpaper_platform::console_available() {
+        ctrlc::set_handler(move || {
+            let _ = proxy.send_event(TrayAction::Exit);
+        })?;
+    }
     events.run_app(&mut app)?;
     app.error.map_or(Ok(()), Err)
 }

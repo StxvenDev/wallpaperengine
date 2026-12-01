@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 #[cfg(windows)]
 mod controller;
 #[cfg(windows)]
@@ -8,6 +10,20 @@ use anyhow::Result;
 use selection::{Command, HELP};
 
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    wallpaper_platform::attach_parent_console();
+    let result = run();
+    #[cfg(windows)]
+    if let Err(error) = &result
+        && !wallpaper_platform::console_available()
+        && std::env::args_os().len() == 1
+    {
+        wallpaper_platform::show_launch_error(&format!("{error:#}"));
+    }
+    result
+}
+
+fn run() -> Result<()> {
     let command = selection::parse(std::env::args_os().skip(1))?;
     match command {
         Command::Help => println!("{HELP}"),

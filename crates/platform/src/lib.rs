@@ -3,6 +3,11 @@
 mod activity;
 pub use activity::SystemActivity;
 #[cfg(windows)]
+mod launch;
+#[cfg(windows)]
+pub use launch::{attach_parent_console, console_available, show_launch_error};
+
+#[cfg(windows)]
 pub use activity::system_activity;
 
 #[cfg(windows)]

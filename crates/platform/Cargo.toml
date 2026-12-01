@@ -3,5 +3,14 @@ name = "wallpaper-platform"
 version.workspace = true
 edition.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+thiserror.workspace = true
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
 [lints]
 workspace = true

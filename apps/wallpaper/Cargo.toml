@@ -3,5 +3,17 @@ name = "wallpaper"
 version.workspace = true
 edition.workspace = true
 
+[dependencies]
+anyhow.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+wallpaper-media = { path = "../../crates/media" }
+wallpaper-render = { path = "../../crates/render" }
+wallpaper-platform = { path = "../../crates/platform" }
+image.workspace = true
+winit.workspace = true
+ctrlc = "3"
+pollster = "0.4"
+
 [lints]
 workspace = true

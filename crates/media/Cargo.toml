@@ -3,5 +3,9 @@ name = "wallpaper-media"
 version.workspace = true
 edition.workspace = true
 
+[dependencies]
+image.workspace = true
+thiserror.workspace = true
+
 [lints]
 workspace = true

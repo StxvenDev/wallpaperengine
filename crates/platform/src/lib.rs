@@ -52,3 +52,8 @@ mod tests {
         assert!(DesktopGeometry::from_edges(i32::MIN, 0, i32::MAX, 1).is_none());
     }
 }
+
+#[cfg(windows)]
+mod autostart;
+#[cfg(windows)]
+pub use autostart::set_autostart;

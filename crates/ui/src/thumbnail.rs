@@ -1,3 +1,4 @@
+use image::ImageDecoder;
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
@@ -82,8 +83,19 @@ fn decode(file: &Path) -> Option<egui::ColorImage> {
     limits.max_alloc = Some(128 * 1024 * 1024);
     limits.max_image_width = Some(16384);
     limits.max_image_height = Some(16384);
-    reader.limits(limits);
-    let image = reader.decode().ok()?.thumbnail(640, 300).to_rgba8();
+    reader.limits(limits.clone());
+    let image = if reader.format() == Some(image::ImageFormat::Jpeg) {
+        let mut decoder = reader.into_decoder().ok()?;
+        limits.reserve(decoder.total_bytes()).ok()?;
+        decoder.set_limits(limits).ok()?;
+        let orientation = decoder.orientation().ok()?;
+        let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
+        image.apply_orientation(orientation);
+        image
+    } else {
+        reader.decode().ok()?
+    };
+    let image = image.thumbnail(640, 300).to_rgba8();
     Some(egui::ColorImage::from_rgba_unmultiplied(
         [image.width() as usize, image.height() as usize],
         image.as_raw(),

@@ -1,4 +1,4 @@
-use super::DesktopGeometry;
+use super::{DesktopGeometry, DesktopMonitor, monitors};
 use ::windows::{
     Win32::{
         Foundation::{
@@ -110,9 +110,15 @@ impl DesktopHost {
         if self.raised { self.shell } else { self.worker }
     }
 
-    fn current(&self) -> bool {
+    /// Comprueba el host actual de Explorer sin pedirle crear un nuevo WorkerW.
+    pub fn is_current(&self) -> bool {
         let shell = unsafe { GetShellWindow() };
         !shell.is_invalid() && shell == self.shell && Self::find(shell).as_ref() == Some(self)
+    }
+
+    /// Pantallas activas en el mismo espacio de coordenadas que acepta `attach_at`.
+    pub fn monitors(&self) -> Result<Vec<DesktopMonitor>, PlatformError> {
+        self.with_dpi_context(monitors::enumerate)?
     }
 
     /// Crea la ventana del fondo con el modo DPI que Explorer usa para su padre.
@@ -156,15 +162,28 @@ impl DesktopHost {
     /// `window` debe ser un HWND propio que el llamador conserve durante la operación.
     /// Llamar en el hilo de su ventana. Si falla, descartar la ventana mediante su propietario.
     pub unsafe fn attach(&self, window: isize) -> Result<(), PlatformError> {
+        unsafe { self.attach_at(window, self.geometry()?) }
+    }
+
+    /// Coloca la ventana del fondo en un rectángulo del escritorio virtual.
+    ///
+    /// # Safety
+    /// `window` debe ser un HWND propio, llamado desde el hilo de la ventana.
+    /// Si falla, el llamador debe descartar la ventana mediante su propietario.
+    pub unsafe fn attach_at(
+        &self,
+        window: isize,
+        bounds: DesktopGeometry,
+    ) -> Result<(), PlatformError> {
+        let (width, height) = bounds.window_size().ok_or(PlatformError::InvalidGeometry)?;
         if !window_alive(window) {
             return Err(PlatformError::InvalidWindow);
         }
-        if !self.current() {
+        if !self.is_current() {
             return Err(PlatformError::HostUnavailable);
         }
         let hwnd = HWND(window as *mut _);
         let parent = self.parent();
-        let geometry = self.geometry()?;
         let result = self.with_dpi_context(|| unsafe {
             let own_dpi = GetWindowDpiAwarenessContext(hwnd);
             let parent_dpi = GetWindowDpiAwarenessContext(parent);
@@ -201,8 +220,8 @@ impl DesktopHost {
                 }
             }
             let mut origin = POINT {
-                x: geometry.x,
-                y: geometry.y,
+                x: bounds.x,
+                y: bounds.y,
             };
             ScreenToClient(parent, &mut origin)
                 .ok()
@@ -213,13 +232,13 @@ impl DesktopHost {
                 after,
                 origin.x,
                 origin.y,
-                geometry.width as i32,
-                geometry.height as i32,
+                width,
+                height,
                 SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
             )
             .map_err(|e| PlatformError::Win32("SetWindowPos", e))
         })?;
-        if result.is_err() && !self.current() {
+        if result.is_err() && !self.is_current() {
             return Err(PlatformError::HostUnavailable);
         }
         result
@@ -229,7 +248,7 @@ impl DesktopHost {
     pub fn is_attached(&self, window: isize) -> bool {
         let hwnd = HWND(window as *mut _);
         if !window_alive(window)
-            || !self.current()
+            || !self.is_current()
             || unsafe { GetParent(hwnd) }.ok() != Some(self.parent())
         {
             return false;

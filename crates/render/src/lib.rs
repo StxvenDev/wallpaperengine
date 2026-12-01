@@ -1,5 +1,8 @@
 //! Presentación y composición de los fondos.
 
+mod viewport;
+pub use viewport::Viewport;
+
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
@@ -22,10 +25,13 @@ pub struct Renderer {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     configured: bool,
+    viewport: Option<Viewport>,
     pipeline: wgpu::RenderPipeline,
+    texture: wgpu::Texture,
+    sampler: wgpu::Sampler,
     bind_group: wgpu::BindGroup,
     crop: wgpu::Buffer,
-    image_size: (u32, u32),
+    max_texture_dimension: u32,
 }
 
 impl Renderer {
@@ -45,12 +51,7 @@ impl Renderer {
         let limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
         let image_size = image.dimensions();
         let max_size = limits.max_texture_dimension_2d;
-        ensure!(
-            (1..=max_size).contains(&image_size.0) && (1..=max_size).contains(&image_size.1),
-            "Image dimensions {}×{} exceed the supported range of 1..={max_size} pixels per side",
-            image_size.0,
-            image_size.1
-        );
+        validate_frame_size(image_size, max_size)?;
         let (device, queue) = adapter
             .request_device(
                 &wgpu::DeviceDescriptor {
@@ -76,8 +77,8 @@ impl Renderer {
         config.height = size.height;
 
         let pipeline = create_pipeline(&device, config.format);
-        let texture = upload_image(&device, &queue, image);
-        let view = texture.create_view(&Default::default());
+        let texture = create_frame_texture(&device, image_size);
+        write_frame(&queue, &texture, image);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("wallpaper sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -90,24 +91,7 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("wallpaper image bindings"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: crop.as_entire_binding(),
-                },
-            ],
-        });
+        let bind_group = bind_frame(&device, &pipeline, &texture, &sampler, &crop);
         Ok(Self {
             surface,
             window,
@@ -115,11 +99,58 @@ impl Renderer {
             queue,
             config,
             configured: false,
+            viewport: None,
             pipeline,
+            texture,
+            sampler,
             bind_group,
             crop,
-            image_size,
+            max_texture_dimension: max_size,
         })
+    }
+
+    /// Uploads decoded RGBA pixels. The current image remains usable if its replacement is invalid.
+    pub fn update_frame(&mut self, frame: &RgbaImage) -> Result<()> {
+        let current = (self.texture.width(), self.texture.height());
+        let next = frame.dimensions();
+        if needs_new_texture(current, next, self.max_texture_dimension)? {
+            self.texture = create_frame_texture(&self.device, next);
+            self.bind_group = bind_frame(
+                &self.device,
+                &self.pipeline,
+                &self.texture,
+                &self.sampler,
+                &self.crop,
+            );
+            if self.configured {
+                self.write_crop();
+            }
+        }
+        write_frame(&self.queue, &self.texture, frame);
+        Ok(())
+    }
+
+    /// Limita el dibujo a la región de esta pantalla en el escritorio virtual.
+    pub fn set_viewport(&mut self, viewport: Option<Viewport>) {
+        self.viewport = viewport;
+        if self.configured {
+            self.write_crop();
+        }
+    }
+
+    fn write_crop(&self) {
+        let image = (self.texture.width(), self.texture.height());
+        let size = (self.config.width, self.config.height);
+        let viewport = self.viewport.unwrap_or(Viewport {
+            canvas: size,
+            origin: (0, 0),
+            extent: size,
+        });
+        self.queue.write_buffer(
+            &self.crop,
+            0,
+            bytemuck::bytes_of(&viewport.transform(image)),
+        );
     }
 
     pub fn resize(&mut self, size: PhysicalSize<u32>) {
@@ -136,15 +167,13 @@ impl Renderer {
             return Ok(FrameStatus::Suspended);
         }
         if !self.configured {
-            let limit = self.device.limits().max_texture_dimension_2d;
+            let limit = self.max_texture_dimension;
             ensure!(
                 width.max(height) <= limit,
                 "Window dimensions {width}×{height} exceed the GPU limit of {limit} pixels per side"
             );
             self.surface.configure(&self.device, &self.config);
-            let crop = visible_fraction(self.image_size, (width, height));
-            self.queue
-                .write_buffer(&self.crop, 0, bytemuck::bytes_of(&crop));
+            self.write_crop();
             self.configured = true;
         }
         let frame = match self.surface.get_current_texture() {
@@ -183,22 +212,52 @@ impl Renderer {
     }
 }
 
-fn upload_image(device: &wgpu::Device, queue: &wgpu::Queue, image: &RgbaImage) -> wgpu::Texture {
-    let size = wgpu::Extent3d {
-        width: image.width(),
-        height: image.height(),
-        depth_or_array_layers: 1,
-    };
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
+fn create_frame_texture(device: &wgpu::Device, (width, height): (u32, u32)) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
         label: Some("wallpaper image"),
-        size,
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8UnormSrgb,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
-    });
+    })
+}
+
+fn bind_frame(
+    device: &wgpu::Device,
+    pipeline: &wgpu::RenderPipeline,
+    texture: &wgpu::Texture,
+    sampler: &wgpu::Sampler,
+    crop: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    let view = texture.create_view(&Default::default());
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("wallpaper image bindings"),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: crop.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+fn write_frame(queue: &wgpu::Queue, texture: &wgpu::Texture, image: &RgbaImage) {
     queue.write_texture(
         texture.as_image_copy(),
         image.as_raw(),
@@ -207,9 +266,8 @@ fn upload_image(device: &wgpu::Device, queue: &wgpu::Queue, image: &RgbaImage) -
             bytes_per_row: Some(image.width() * 4),
             rows_per_image: Some(image.height()),
         },
-        size,
+        texture.size(),
     );
-    texture
 }
 
 fn create_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
@@ -249,6 +307,22 @@ fn visible_fraction(image: (u32, u32), window: (u32, u32)) -> [f32; 2] {
     ]
 }
 
+fn validate_frame_size((width, height): (u32, u32), limit: u32) -> Result<()> {
+    ensure!(
+        (1..=limit).contains(&width) && (1..=limit).contains(&height),
+        "Image dimensions {width}×{height} exceed the supported range of 1..={limit} pixels per side"
+    );
+    Ok(())
+}
+
+fn needs_new_texture(current: (u32, u32), next: (u32, u32), limit: u32) -> Result<bool> {
+    if current == next {
+        return Ok(false);
+    }
+    validate_frame_size(next, limit)?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::visible_fraction;
@@ -269,5 +343,18 @@ mod tests {
         assert_eq!(visible_fraction((400, 200), (100, 100)), [0.5, 1.0]);
         assert_eq!(visible_fraction((200, 400), (100, 100)), [1.0, 0.5]);
         assert_eq!(visible_fraction((200, 400), (400, 800)), [1.0, 1.0]);
+    }
+
+    #[test]
+    fn animation_reuses_equal_frames_and_resizes_only_for_supported_dimensions()
+    -> anyhow::Result<()> {
+        let current = (8, 4);
+        assert!(!super::needs_new_texture(current, (8, 4), 16)?);
+        assert!(super::needs_new_texture(current, (4, 8), 16)?);
+        assert!(super::needs_new_texture(current, (16, 1), 16)?);
+        for invalid in [(0, 4), (8, 0), (17, 4), (8, 17)] {
+            assert!(super::needs_new_texture(current, invalid, 16).is_err());
+        }
+        Ok(())
     }
 }

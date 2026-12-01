@@ -435,3 +435,47 @@ pub fn run(command: Command) -> Result<()> {
     events.run_app(&mut app)?;
     app.error.map_or(Ok(()), Err)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restoration_respects_the_active_layout_and_an_empty_assignment() {
+        let mut config = Config::default();
+        config
+            .assignments
+            .insert("display".into(), "local.png".into());
+        config.span = Some("wide.gif".into());
+        assert_eq!(
+            desktop_choice(&config),
+            Some(Choice::Assigned(config.assignments.clone()))
+        );
+        config.layout = Layout::Span;
+        assert_eq!(
+            desktop_choice(&config),
+            Some(Choice::Span("wide.gif".into()))
+        );
+        config.span = None;
+        assert_eq!(desktop_choice(&config), None);
+    }
+
+    #[test]
+    fn missing_report_includes_each_unavailable_asset_once() -> Result<()> {
+        let present = std::env::current_exe()?;
+        let missing = present.with_extension("missing-wallpaper-fixture");
+        let mut config = Config::default();
+        config.add(present);
+        assert!(missing_files(&config).is_none());
+        config.add(missing.clone());
+        config.assignments.insert("display".into(), missing.clone());
+        config.span = Some(missing.clone());
+        let message = missing_files(&config).context("Falta el diagnóstico de archivo")?;
+        assert_eq!(
+            message.matches(missing.to_string_lossy().as_ref()).count(),
+            1
+        );
+        assert!(message.contains("(1)"));
+        Ok(())
+    }
+}

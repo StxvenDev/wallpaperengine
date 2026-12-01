@@ -200,8 +200,7 @@ impl Settings {
                     .add_filter(
                         "Fondos",
                         &[
-                            "png", "jpg", "jpeg", "gif", "mp4", "m4v", "webm", "mkv", "mov", "avi",
-                            "wmv", "mpeg", "mpg", "ogv",
+                            "png", "jpg", "jpeg", "gif", "mp4", "m4v", "webm", "mkv", "mov",
                         ],
                     )
                     .pick_files()

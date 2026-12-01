@@ -1,0 +1,8 @@
+/target/
+/.tools/
+/.worktrees/
+.idea/
+.vscode/
+*.user
+*.pdb
+*.swp

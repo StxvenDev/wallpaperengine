@@ -1,0 +1,7 @@
+[package]
+name = "wallpaper"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true

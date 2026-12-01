@@ -1,5 +1,5 @@
 mod pacing;
-use self::pacing::FrameSchedule;
+use self::pacing::{FramePixels, FrameSchedule};
 use crate::selection::Choice;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -143,7 +143,6 @@ struct Output {
     schedule: FrameSchedule,
     needs_upload: bool,
     auto_blocked: bool,
-    presented: bool,
 }
 
 impl Output {
@@ -203,7 +202,6 @@ impl Output {
             schedule,
             needs_upload: false,
             auto_blocked: false,
-            presented: false,
         })
     }
 
@@ -212,7 +210,7 @@ impl Output {
     }
 
     fn can_draw(&self) -> bool {
-        !self.auto_blocked || !self.presented
+        self.schedule.can_draw(self.auto_blocked)
     }
 
     fn mark_upload(&mut self, now: Instant) {
@@ -366,7 +364,7 @@ impl Engine {
                 if out.target.viewport != target.viewport {
                     out.renderer.set_viewport(target.viewport);
                     out.target.viewport = target.viewport;
-                    out.schedule.request(Instant::now());
+                    out.schedule.layout_changed(Instant::now());
                 }
             } else {
                 let playback = &self.tracks[target.track];
@@ -462,14 +460,18 @@ impl Engine {
             }
             WindowEvent::Resized(size) => {
                 out.renderer.resize(*size);
-                out.schedule.request(Instant::now());
+                out.schedule.layout_changed(Instant::now());
             }
-            WindowEvent::RedrawRequested if !out.can_draw() => {}
             WindowEvent::RedrawRequested => {
-                if !out.schedule.begin(Instant::now(), self.interval) {
+                let Some(pixels) = out.schedule.begin_draw(
+                    Instant::now(),
+                    self.interval,
+                    out.auto_blocked,
+                    out.needs_upload,
+                ) else {
                     return Ok(false);
-                }
-                if out.needs_upload && !out.auto_blocked {
+                };
+                if pixels == FramePixels::Latest {
                     out.renderer.update_frame_with_quality(
                         self.tracks[out.target.track].current_frame(),
                         self.quality,
@@ -485,7 +487,7 @@ impl Engine {
                         };
                         out.schedule.request(Instant::now() + delay);
                     }
-                    Ok(FrameStatus::Presented) => out.presented = true,
+                    Ok(FrameStatus::Presented) => out.schedule.presented(),
                     Ok(FrameStatus::Suspended) => {}
                     Err(_) if !out.still_attached() => {
                         self.outputs.remove(index);

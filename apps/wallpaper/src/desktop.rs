@@ -1,10 +1,10 @@
 use crate::Options;
 use anyhow::{Context, Result, bail};
-use image::RgbaImage;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use wallpaper_media::Playback;
 use wallpaper_platform::{DesktopGeometry, DesktopHost, PlatformError, window_alive};
 use wallpaper_render::{FrameStatus, Renderer};
 use winit::{
@@ -21,7 +21,7 @@ const STARTUP_WAIT: Duration = Duration::from_secs(12);
 
 /// Keeps the last decoded image so a replaced Explorer can acquire a fresh surface.
 struct Wallpaper {
-    image: RgbaImage,
+    playback: Playback,
     preview: bool,
     output: Option<Output>,
     error: Option<anyhow::Error>,
@@ -71,7 +71,10 @@ impl Wallpaper {
             // SAFETY: winit created this live HWND on the current event-loop thread.
             unsafe { host.attach(hwnd)? };
         }
-        let renderer = match pollster::block_on(Renderer::new(window.clone(), &self.image)) {
+        let renderer = match pollster::block_on(Renderer::new(
+            window.clone(),
+            self.playback.current_frame(),
+        )) {
             Ok(renderer) => renderer,
             Err(_)
                 if binding
@@ -175,6 +178,28 @@ impl ApplicationHandler for Wallpaper {
             let next = Instant::now() + Duration::from_secs(2);
             self.next_check = self.startup_deadline.map_or(next, |end| next.min(end));
         }
+        if let Some(output) = &mut self.output
+            && self
+                .playback
+                .next_deadline()
+                .is_some_and(|deadline| now >= deadline)
+        {
+            match self.playback.poll(now) {
+                Ok(true) => {
+                    if let Err(error) = output.renderer.update_frame(self.playback.current_frame())
+                    {
+                        self.fail(events, error);
+                        return;
+                    }
+                    output.window.request_redraw();
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    self.fail(events, error.into());
+                    return;
+                }
+            }
+        }
         if self.next_draw.is_some_and(|deadline| now >= deadline) {
             self.next_draw = None;
             if let Some(output) = &self.output {
@@ -185,12 +210,17 @@ impl ApplicationHandler for Wallpaper {
             (true, draw) => draw,
             (false, draw) => Some(draw.map_or(self.next_check, |t| t.min(self.next_check))),
         };
+        let media_deadline = self
+            .output
+            .as_ref()
+            .and_then(|_| self.playback.next_deadline());
+        let deadline = deadline.into_iter().chain(media_deadline).min();
         events.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
 
 pub fn run(options: Options) -> Result<()> {
-    let image = wallpaper_media::load_image(&options.file)
+    let playback = Playback::open(&options.file)
         .with_context(|| format!("No se pudo abrir {}", options.file.display()))?;
     let events = EventLoop::<()>::with_user_event().build()?;
     let proxy = events.create_proxy();
@@ -198,7 +228,7 @@ pub fn run(options: Options) -> Result<()> {
         let _ = proxy.send_event(());
     })?;
     let mut app = Wallpaper {
-        image,
+        playback,
         preview: options.preview,
         output: None,
         error: None,

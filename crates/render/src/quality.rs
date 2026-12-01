@@ -14,7 +14,16 @@ pub(super) fn texture_pixels(
     let (width, height) = image.dimensions();
     ensure!(width > 0 && height > 0, "La imagen está vacía");
     let scale = |side: u32| ((u64::from(side) * u64::from(quality) + 50) / 100).max(1) as u32;
-    let (w, h) = (scale(width), scale(height));
+    ensure!(limit > 0, "El adaptador no admite texturas 2D");
+    let longest = u64::from(width.max(height));
+    let fit = |side| {
+        if scale(width.max(height)) > limit {
+            ((u64::from(side) * u64::from(limit) + longest / 2) / longest).max(1) as u32
+        } else {
+            scale(side)
+        }
+    };
+    let (w, h) = (fit(width), fit(height));
     super::validate_frame_size((w, h), limit)?;
     if (w, h) == (width, height) {
         return Ok(Cow::Borrowed(image));
@@ -56,7 +65,12 @@ mod tests {
     fn applies_gpu_limits_to_reduced_upload_and_keeps_thin_images_visible() -> Result<()> {
         let source = RgbaImage::new(1, 17);
         assert_eq!(texture_pixels(&source, 25, 8)?.dimensions(), (1, 4));
-        assert!(texture_pixels(&source, 100, 8).is_err());
+        assert_eq!(texture_pixels(&source, 100, 8)?.dimensions(), (1, 8));
+        assert_eq!(
+            texture_pixels(&RgbaImage::new(24, 12), 100, 8)?.dimensions(),
+            (8, 4)
+        );
+        assert!(texture_pixels(&source, 100, 0).is_err());
         assert!(texture_pixels(&source, 0, 8).is_err());
         Ok(())
     }

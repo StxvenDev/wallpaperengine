@@ -118,6 +118,20 @@ impl Settings {
         self.window.request_redraw();
     }
 
+    pub fn set_retry_allowed(&mut self, allowed: bool) {
+        if self.editor.allow_retry != allowed {
+            self.editor.allow_retry = allowed;
+            self.window.request_redraw();
+        }
+    }
+
+    /// Restores an in-flight Apply if the settings window was closed and reopened.
+    pub fn resume_apply(&mut self, next: Config) {
+        self.editor.draft = next.clone();
+        self.editor.pending = Some(next);
+        self.window.request_redraw();
+    }
+
     pub fn finish_apply(&mut self, result: std::result::Result<(), String>) {
         self.editor.finish_apply(result);
         self.window.request_redraw();
@@ -318,5 +332,16 @@ mod tests {
         editor.finish_apply(Ok(()));
         assert_eq!(editor.applied.fps, 24);
         assert_eq!(editor.draft.fps, 60);
+    }
+
+    #[test]
+    fn unavailable_scene_can_retry_without_edits_but_only_once_while_pending() {
+        let mut editor = Editor::new(Config::default(), vec![]);
+        assert!(editor.apply().is_none());
+        editor.allow_retry = true;
+        assert!(matches!(editor.apply(), Some(Action::Apply(_))));
+        assert!(editor.apply().is_none());
+        editor.finish_apply(Err("Sigue desconectado".into()));
+        assert!(editor.apply().is_some());
     }
 }

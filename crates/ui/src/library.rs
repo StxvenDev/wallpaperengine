@@ -12,7 +12,8 @@ enum Tab {
 pub(super) struct Editor {
     pub draft: Config,
     pub applied: Config,
-    pending: Option<Config>,
+    pub pending: Option<Config>,
+    pub allow_retry: bool,
     pub selected: Option<PathBuf>,
     pub monitors: Vec<(String, String)>,
     monitor: Option<String>,
@@ -30,6 +31,7 @@ impl Editor {
             applied: config.clone(),
             draft: config,
             pending: None,
+            allow_retry: false,
             monitors,
             tab: Tab::Library,
             status: String::new(),
@@ -77,7 +79,7 @@ impl Editor {
     }
 
     pub fn apply(&mut self) -> Option<Action> {
-        if self.pending.is_some() || self.draft == self.applied {
+        if self.pending.is_some() || (self.draft == self.applied && !self.allow_retry) {
             return None;
         }
         self.status = String::new();
@@ -125,11 +127,15 @@ impl Editor {
                     ui,
                     if pending {
                         "Aplicando…"
+                    } else if self.allow_retry && !changed {
+                        "Reintentar fondo"
                     } else {
                         "Aplicar cambios"
                     },
                 );
-                if ui.add_enabled(changed && !pending, button).clicked()
+                if ui
+                    .add_enabled((changed || self.allow_retry) && !pending, button)
+                    .clicked()
                     && let Some(action) = self.apply()
                 {
                     actions.push(action);

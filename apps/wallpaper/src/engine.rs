@@ -223,6 +223,12 @@ impl Output {
     }
 }
 
+/// Medios locales abiertos y pausados. La escena puede enviarse al hilo de winit.
+pub(crate) struct PreparedScene {
+    layout: Layout,
+    tracks: Vec<Playback>,
+}
+
 pub(crate) struct Engine {
     layout: Layout,
     host: Option<DesktopHost>,
@@ -240,6 +246,10 @@ pub(crate) struct Engine {
 
 impl Engine {
     pub(crate) fn new(choice: Choice) -> Result<Self> {
+        Self::from_prepared(Self::prepare(choice)?)
+    }
+
+    pub(crate) fn prepare(choice: Choice) -> Result<PreparedScene> {
         let (layout, files) = match choice {
             Choice::Preview(path) => (Layout::Preview, vec![path]),
             Choice::Primary(path) => (Layout::Primary, vec![path]),
@@ -261,6 +271,11 @@ impl Engine {
             playback.set_paused(true, Instant::now())?;
             tracks.push(playback);
         }
+        Ok(PreparedScene { layout, tracks })
+    }
+
+    pub(crate) fn from_prepared(scene: PreparedScene) -> Result<Self> {
+        let PreparedScene { layout, tracks } = scene;
         let now = Instant::now();
         let mut engine = Self {
             layout,
@@ -531,6 +546,12 @@ fn wait_for_host(error: &anyhow::Error, startup_deadline: Option<Instant>, now: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prepared_scene_can_be_sent_to_the_window_thread() {
+        fn assert_send<T: Send>() {}
+        assert_send::<PreparedScene>();
+    }
 
     fn monitor(id: &str, x: i32, y: i32, w: u32, h: u32, primary: bool) -> DesktopMonitor {
         DesktopMonitor {

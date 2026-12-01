@@ -58,6 +58,11 @@ pub fn enumerate_monitors() -> Result<Vec<DesktopMonitor>, PlatformError> {
     monitors::enumerate()
 }
 
+#[cfg(windows)]
+mod autostart;
+#[cfg(windows)]
+pub use autostart::set_autostart;
+
 #[cfg(test)]
 mod tests {
     use super::*;

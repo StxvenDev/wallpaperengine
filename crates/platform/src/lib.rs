@@ -1,6 +1,11 @@
 //! Integración con el escritorio del sistema operativo.
 
 #[cfg(windows)]
+mod tray;
+#[cfg(windows)]
+pub use tray::{Tray, TrayAction};
+
+#[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 pub use windows::{DesktopHost, PlatformError, window_alive};

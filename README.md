@@ -87,7 +87,7 @@ El informe recoge las comprobaciones en escritorio real y los escenarios que req
 | `crates/media` | Entrega cuadros RGBA y sus tiempos. Usa `image` para fotos y GIF, y GStreamer para el reloj y la decodificación de vídeo. Una cola de dos cuadros limita la acumulación si el renderizador va más despacio. |
 | `crates/render` | Dibuja con wgpu y un shader WGSL. Reutiliza la textura si se mantienen las dimensiones. Para el fondo extendido calcula el recorte de cada monitor sobre un mismo escritorio virtual, incluidas las coordenadas negativas. |
 | `crates/platform` | Encapsula Win32 para descubrir el anfitrión de Explorer, enumerar monitores, leer el estado de energía, mostrar la bandeja y gestionar el inicio de sesión. |
-| `crates/ui` | Implementa la biblioteca y las preferencias con egui, y usa el selector nativo de archivos. Mantiene un borrador de los cambios hasta que el coordinador confirma que se aplicaron. |
+| `crates/ui` | Implementa la biblioteca y las preferencias con egui. En Windows, el selector de archivos se ejecuta en un proceso separado para que las extensiones de Explorer no interfieran con la reproducción. Los cambios permanecen en borrador hasta que se aplican. |
 
 El fondo se coloca en la jerarquía `Progman`/`WorkerW` de Explorer para que los iconos sigan recibiendo los clics. El motor comprueba si Explorer ha recreado el anfitrión y vuelve a asociar sus propias ventanas. Esta jerarquía es interna de Windows y su comportamiento puede variar entre versiones.
 

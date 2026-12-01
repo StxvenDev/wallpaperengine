@@ -1,8 +1,20 @@
-# Verificación de Windows · v0.1.0-rc.1
+# Verificación en Windows
+
+## v0.1.0-rc.2 · Cierre al aplicar un vídeo
+
+En la candidata anterior, Windows registró una excepción de acceso a memoria al pulsar **Aplicar cambios**. La pila del hilo que falló mostraba a `gstwasapi2.dll` intentando crear una salida de audio. En ese proceso estaba cargada una versión antigua de la biblioteca de C++ de Office tras la selección de archivos. El vídeo estaba configurado para reproducirse en silencio, pero GStreamer todavía podía intentar inicializar el dispositivo.
+
+El reproductor ahora descarta el audio desde que crea la canalización. El selector nativo se abre en un proceso separado para que las extensiones de Explorer que use el diálogo queden fuera del reproductor.
+
+Con el ejecutable release y perfiles temporales, se añadió un MP4 con vídeo H.264 y audio AAC usando el selector real. Se aplicó sobre un PNG que ya estaba activo, se comprobó el nuevo fondo en el escritorio y se leyó la asignación guardada. En otra sesión se añadieron el MP4 y un PNG al catálogo sin asignarlos. En ambos casos el proceso siguió vivo después de aplicar y salió normalmente desde la bandeja.
+
+Las 53 pruebas del workspace pasaron en Windows 10, incluidas las de escritorio. El formato y Clippy con advertencias tratadas como errores también pasaron. El SHA-256 del ejecutable comprobado es `4e231c1ca9418da1a25f67e0f2376bdffa4b0e6ba9d24b99614f242dc7d255bd`.
+
+## v0.1.0-rc.1 · Validación inicial
 
 La sesión de prueba usó Windows 10 x64 (compilación 19045), Explorer y dos monitores en modo extendido. El principal medía 1366 × 768 en (0, 0) y el segundo, 1920 × 1080 en (1366, −139). El workspace se compiló con Rust 1.100.1 y se usó GStreamer 1.28.9.
 
-## Repetir las comprobaciones
+### Repetir las comprobaciones
 
 Prepara el entorno de compilación y ejecuta estas órdenes desde la raíz. [Requisitos y compilación](../README.md#requisitos-y-compilación)
 
@@ -15,7 +27,7 @@ cargo build --release --locked -p wallpaper
 
 La tercera orden incluye las pruebas que requieren Explorer y un adaptador gráfico. En el equipo de validación también se usó `--offline` para reutilizar las dependencias fijadas por el lockfile.
 
-## Comprobaciones por fase
+### Comprobaciones por fase
 
 | Fase | Integración en `main` | Cómo probarla |
 | --- | --- | --- |
@@ -29,7 +41,7 @@ Las **50 pruebas** del workspace pasaron, incluidas las tres que acceden a la se
 
 El SHA-256 del ejecutable probado en esta máquina es `f633f826eb7b45f80329a87c9d3d3da813ed633f764e9badfaf15a817abb773f`.
 
-## Consumo observado en este equipo
+### Consumo observado en este equipo
 
 Se usó un PNG de 1280 × 720 y un MP4 H.264 de la misma resolución a 30 FPS. Cada estado tuvo 18 segundos de estabilización y aproximadamente 5 segundos de muestreo, con los ajustes predeterminados. El equipo tenía ocho procesadores lógicos. Un 100 % de CPU en esta tabla equivale a un núcleo lógico completo. La memoria es la media del conjunto de trabajo del proceso. La columna GPU recoge el motor más ocupado en la última lectura.
 
@@ -44,7 +56,7 @@ Se usó un PNG de 1280 × 720 y un MP4 H.264 de la misma resolución a 30 FPS. C
 
 La medición de pausa manual conservó el mismo proceso y la misma ventana de fondo. GStreamer confirmó la secuencia de reproducción, pausa y reanudación. La sonda de decodificación contó 113 cuadros durante la muestra activa y 0 durante la pausa. Los valores «s/d» indican que el contador de Windows no proporcionó una lectura para ese proceso.
 
-## Cobertura del escritorio
+### Cobertura del escritorio
 
 Al activar ambos diseños, Windows creó dos ventanas hijas de Explorer con las coordenadas y dimensiones de sus monitores. Al salir, el proceso liberó ambas ventanas. Las demás ventanas cubrían los puntos de muestra de las dos pantallas, por lo que quedó pendiente la confirmación visual del color del fondo y de la continuidad entre pantallas.
 

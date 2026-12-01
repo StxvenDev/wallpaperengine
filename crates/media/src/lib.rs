@@ -1,6 +1,6 @@
 //! Lectura de medios locales y conversión al formato de la textura.
 
-use image::{ImageFormat, ImageReader, RgbaImage};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage};
 use std::{
     fs::File,
     io::{BufRead, BufReader, Seek},
@@ -149,6 +149,17 @@ fn decode<R: BufRead + Seek>(reader: ImageReader<R>) -> Result<RgbaImage, MediaE
     let reader = reader.with_guessed_format()?;
     if !matches!(reader.format(), Some(ImageFormat::Png | ImageFormat::Jpeg)) {
         return Err(MediaError::Unsupported);
+    }
+    if reader.format() == Some(ImageFormat::Jpeg) {
+        let mut decoder = reader.into_decoder()?;
+        // Mantener la reserva del búfer de salida que hace ImageReader::decode.
+        let mut limits = Limits::default();
+        limits.reserve(decoder.total_bytes())?;
+        decoder.set_limits(limits)?;
+        let orientation = decoder.orientation()?;
+        let mut image = DynamicImage::from_decoder(decoder)?;
+        image.apply_orientation(orientation);
+        return Ok(image.into_rgba8());
     }
     Ok(reader.decode()?.into_rgba8())
 }

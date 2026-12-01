@@ -1,5 +1,6 @@
 //! Presentación y composición de los fondos.
 
+mod quality;
 mod viewport;
 pub use viewport::Viewport;
 
@@ -28,6 +29,7 @@ pub struct Renderer {
     viewport: Option<Viewport>,
     pipeline: wgpu::RenderPipeline,
     texture: wgpu::Texture,
+    source_size: (u32, u32),
     sampler: wgpu::Sampler,
     bind_group: wgpu::BindGroup,
     crop: wgpu::Buffer,
@@ -36,6 +38,14 @@ pub struct Renderer {
 
 impl Renderer {
     pub async fn new(window: Arc<Window>, image: &RgbaImage) -> Result<Self> {
+        Self::new_with_quality(window, image, 100).await
+    }
+
+    pub async fn new_with_quality(
+        window: Arc<Window>,
+        image: &RgbaImage,
+        quality: u32,
+    ) -> Result<Self> {
         let instance = wgpu::Instance::default();
         let surface = instance
             .create_surface(Arc::clone(&window))
@@ -49,9 +59,8 @@ impl Renderer {
             .await
             .context("No compatible graphics adapter could present to the wallpaper window")?;
         let limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
-        let image_size = image.dimensions();
         let max_size = limits.max_texture_dimension_2d;
-        validate_frame_size(image_size, max_size)?;
+        let pixels = quality::texture_pixels(image, quality, max_size)?;
         let (device, queue) = adapter
             .request_device(
                 &wgpu::DeviceDescriptor {
@@ -77,8 +86,8 @@ impl Renderer {
         config.height = size.height;
 
         let pipeline = create_pipeline(&device, config.format);
-        let texture = create_frame_texture(&device, image_size);
-        write_frame(&queue, &texture, image);
+        let texture = create_frame_texture(&device, pixels.dimensions());
+        write_frame(&queue, &texture, &pixels);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("wallpaper sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -102,6 +111,7 @@ impl Renderer {
             viewport: None,
             pipeline,
             texture,
+            source_size: image.dimensions(),
             sampler,
             bind_group,
             crop,
@@ -111,8 +121,13 @@ impl Renderer {
 
     /// Uploads decoded RGBA pixels. The current image remains usable if its replacement is invalid.
     pub fn update_frame(&mut self, frame: &RgbaImage) -> Result<()> {
+        self.update_frame_with_quality(frame, 100)
+    }
+
+    pub fn update_frame_with_quality(&mut self, frame: &RgbaImage, quality: u32) -> Result<()> {
+        let pixels = quality::texture_pixels(frame, quality, self.max_texture_dimension)?;
         let current = (self.texture.width(), self.texture.height());
-        let next = frame.dimensions();
+        let next = pixels.dimensions();
         if needs_new_texture(current, next, self.max_texture_dimension)? {
             self.texture = create_frame_texture(&self.device, next);
             self.bind_group = bind_frame(
@@ -122,11 +137,14 @@ impl Renderer {
                 &self.sampler,
                 &self.crop,
             );
+        }
+        if self.source_size != frame.dimensions() {
+            self.source_size = frame.dimensions();
             if self.configured {
                 self.write_crop();
             }
         }
-        write_frame(&self.queue, &self.texture, frame);
+        write_frame(&self.queue, &self.texture, &pixels);
         Ok(())
     }
 
@@ -139,7 +157,7 @@ impl Renderer {
     }
 
     fn write_crop(&self) {
-        let image = (self.texture.width(), self.texture.height());
+        let image = self.source_size;
         let size = (self.config.width, self.config.height);
         let viewport = self.viewport.unwrap_or(Viewport {
             canvas: size,

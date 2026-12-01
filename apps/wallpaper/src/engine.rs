@@ -1,3 +1,5 @@
+mod pacing;
+use self::pacing::FrameSchedule;
 use crate::selection::Choice;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -112,7 +114,8 @@ struct Output {
     hwnd: isize,
     target: Target,
     host: Option<DesktopHost>,
-    retry_draw: Option<Instant>,
+    schedule: FrameSchedule,
+    needs_upload: bool,
 }
 
 impl Output {
@@ -121,6 +124,7 @@ impl Output {
         target: Target,
         host: Option<DesktopHost>,
         playback: &Playback,
+        quality: u32,
     ) -> Result<Self> {
         let desktop = host.is_some();
         let size = target.bounds.map_or(PhysicalSize::new(960, 540), |b| {
@@ -145,26 +149,31 @@ impl Output {
             // SAFETY: la ventana winit vive en este hilo y conserva el HWND.
             unsafe { host.attach_at(hwnd, bounds)? };
         }
-        let mut renderer =
-            match pollster::block_on(Renderer::new(window.clone(), playback.current_frame())) {
-                Ok(renderer) => renderer,
-                Err(_) if host.is_some_and(|h| !h.is_attached(hwnd)) => {
-                    return Err(PlatformError::HostUnavailable.into());
-                }
-                Err(error) => return Err(error.context("No se pudo abrir la superficie gráfica")),
-            };
+        let mut renderer = match pollster::block_on(Renderer::new_with_quality(
+            window.clone(),
+            playback.current_frame(),
+            quality,
+        )) {
+            Ok(renderer) => renderer,
+            Err(_) if host.is_some_and(|h| !h.is_attached(hwnd)) => {
+                return Err(PlatformError::HostUnavailable.into());
+            }
+            Err(error) => return Err(error.context("No se pudo abrir la superficie gráfica")),
+        };
         renderer.set_viewport(target.viewport);
         if !desktop {
             window.set_visible(true);
         }
-        window.request_redraw();
+        let mut schedule = FrameSchedule::default();
+        schedule.request(Instant::now());
         Ok(Self {
             renderer,
             window,
             hwnd,
             target,
             host,
-            retry_draw: None,
+            schedule,
+            needs_upload: false,
         })
     }
 
@@ -183,6 +192,8 @@ pub(crate) struct Engine {
     recovering: bool,
     missing: BTreeSet<String>,
     paused: bool,
+    interval: Duration,
+    quality: u32,
 }
 
 impl Engine {
@@ -209,7 +220,7 @@ impl Engine {
             tracks.push(playback);
         }
         let now = Instant::now();
-        Ok(Self {
+        let mut engine = Self {
             layout,
             host: None,
             tracks,
@@ -219,7 +230,11 @@ impl Engine {
             recovering: false,
             missing: BTreeSet::new(),
             paused: false,
-        })
+            interval: Duration::ZERO,
+            quality: 100,
+        };
+        engine.set_limits(30, 100)?;
+        Ok(engine)
     }
 
     pub(crate) fn sync(&mut self, events: &ActiveEventLoop) -> Result<()> {
@@ -290,12 +305,12 @@ impl Engine {
                 if out.target.viewport != target.viewport {
                     out.renderer.set_viewport(target.viewport);
                     out.target.viewport = target.viewport;
-                    out.window.request_redraw();
+                    out.schedule.request(Instant::now());
                 }
             } else {
                 let playback = &self.tracks[target.track];
                 self.outputs
-                    .push(Output::open(events, target, host, playback)?);
+                    .push(Output::open(events, target, host, playback, self.quality)?);
             }
         }
         Ok(())
@@ -306,6 +321,27 @@ impl Engine {
         for (i, track) in self.tracks.iter_mut().enumerate() {
             let has_output = self.outputs.iter().any(|out| out.target.track == i);
             track.set_paused(paused || !has_output, now)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_limits(&mut self, fps: u32, quality: u32) -> Result<()> {
+        ensure!(
+            (1..=120).contains(&fps),
+            "El límite de FPS debe estar entre 1 y 120"
+        );
+        ensure!(
+            (25..=100).contains(&quality),
+            "La calidad debe estar entre 25 y 100 %"
+        );
+        self.interval = Duration::from_nanos(1_000_000_000_u64.div_ceil(u64::from(fps)));
+        if self.quality != quality {
+            self.quality = quality;
+            let now = Instant::now();
+            for out in &mut self.outputs {
+                out.needs_upload = true;
+                out.schedule.request(now);
+            }
         }
         Ok(())
     }
@@ -326,19 +362,31 @@ impl Engine {
             }
             WindowEvent::Resized(size) => {
                 out.renderer.resize(*size);
-                out.window.request_redraw();
+                out.schedule.request(Instant::now());
             }
-            WindowEvent::RedrawRequested => match out.renderer.render() {
-                Ok(FrameStatus::Retry) => {
-                    out.retry_draw = Some(Instant::now() + Duration::from_millis(80))
+            WindowEvent::RedrawRequested => {
+                if !out.schedule.begin(Instant::now(), self.interval) {
+                    return Ok(false);
                 }
-                Ok(_) => out.retry_draw = None,
-                Err(_) if !out.still_attached() => {
-                    self.outputs.remove(index);
-                    self.next_check = Some(Instant::now());
+                if out.needs_upload {
+                    out.renderer.update_frame_with_quality(
+                        self.tracks[out.target.track].current_frame(),
+                        self.quality,
+                    )?;
+                    out.needs_upload = false;
                 }
-                Err(error) => return Err(error),
-            },
+                match out.renderer.render() {
+                    Ok(FrameStatus::Retry) => out
+                        .schedule
+                        .request(Instant::now() + Duration::from_millis(80)),
+                    Ok(_) => {}
+                    Err(_) if !out.still_attached() => {
+                        self.outputs.remove(index);
+                        self.next_check = Some(Instant::now());
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
             _ => {}
         }
         Ok(false)
@@ -351,14 +399,13 @@ impl Engine {
         for (i, track) in self.tracks.iter_mut().enumerate() {
             if track.poll(now)? {
                 for out in self.outputs.iter_mut().filter(|out| out.target.track == i) {
-                    out.renderer.update_frame(track.current_frame())?;
-                    out.window.request_redraw();
+                    out.needs_upload = true;
+                    out.schedule.request(now);
                 }
             }
         }
         for out in &mut self.outputs {
-            if out.retry_draw.is_some_and(|next| now >= next) {
-                out.retry_draw = None;
+            if out.schedule.queue(now, self.interval) {
                 out.window.request_redraw();
             }
         }
@@ -368,7 +415,11 @@ impl Engine {
     pub(crate) fn deadline(&self) -> Option<Instant> {
         self.next_check
             .into_iter()
-            .chain(self.outputs.iter().filter_map(|out| out.retry_draw))
+            .chain(
+                self.outputs
+                    .iter()
+                    .filter_map(|out| out.schedule.deadline(self.interval)),
+            )
             .chain(self.tracks.iter().filter_map(Playback::next_deadline))
             .min()
     }

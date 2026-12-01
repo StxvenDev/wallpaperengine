@@ -4,7 +4,7 @@ mod desktop;
 use anyhow::{Result, bail};
 use std::{ffi::OsString, path::PathBuf};
 
-const HELP: &str = "Wallpaper Engine para Windows\n\nUso: wallpaper [--preview] <imagen.png|imagen.jpg>\n\n--preview   Abrir el mismo fondo en una ventana de prueba.\n--help      Mostrar esta ayuda.\nCtrl+C      Salir y liberar el escritorio.";
+const HELP: &str = "Wallpaper Engine para Windows\n\nUso: wallpaper [--preview] <archivo.png|jpg|gif|mp4|webm>\n\n--preview   Abrir el mismo fondo en una ventana de prueba.\n--help      Mostrar esta ayuda.\nCtrl+C      Salir y liberar el escritorio.";
 
 #[derive(Debug, PartialEq)]
 struct Options {
@@ -26,7 +26,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>> {
         } else if !literal && arg.to_string_lossy().starts_with('-') {
             bail!("Opción desconocida: {}", arg.to_string_lossy());
         } else if file.replace(PathBuf::from(arg)).is_some() {
-            bail!("Indica un solo archivo de imagen.");
+            bail!("Indica un solo archivo multimedia.");
         }
     }
     Ok(file.map(|file| Options { file, preview }))

@@ -48,3 +48,13 @@ cargo run --locked -p wallpaper -- "C:\ruta\fondo.webm"
 ```
 
 Para comprobar un archivo con GStreamer fuera de la aplicación, ejecuta `gst-discoverer-1.0 "C:\ruta\fondo.mp4"`. MP4 y WebM son contenedores; este proyecto comprueba H.264 en MP4 y VP9 en WebM. La reproducción de otros códecs depende de los plugins disponibles. En este equipo hay un entorno local de desarrollo: carga `. .\.tools\env.ps1` y `. .\.tools\gstreamer\env.ps1` antes de usar Cargo o de lanzar el ejecutable. En otra instalación de Windows sigue los requisitos de compilación anteriores.
+
+## Varios monitores
+
+Lista los identificadores en la primera columna con `cargo run --locked -p wallpaper -- --list-monitors`. El modo extendido decodifica una sola escena y proyecta una región de ella en cada pantalla, incluidas pantallas con coordenadas negativas. Para usar archivos distintos, repite el argumento de monitor.
+
+```powershell
+cargo run --locked -p wallpaper -- --span "C:\ruta\paisaje.mp4"
+cargo run --locked -p wallpaper -- --monitor "<ID A>" "C:\ruta\imagen.jpg" --monitor "<ID B>" "C:\ruta\animacion.gif"
+```
+

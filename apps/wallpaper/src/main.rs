@@ -1,5 +1,5 @@
 #[cfg(windows)]
-mod desktop;
+mod controller;
 #[cfg(windows)]
 mod engine;
 mod selection;
@@ -10,7 +10,7 @@ use selection::{Command, HELP};
 fn main() -> Result<()> {
     let command = selection::parse(std::env::args_os().skip(1))?;
     match command {
-        Command::Help | Command::Library | Command::Background => println!("{HELP}"),
+        Command::Help => println!("{HELP}"),
         #[cfg(windows)]
         Command::Monitors => {
             for m in wallpaper_platform::enumerate_monitors()? {
@@ -21,7 +21,7 @@ fn main() -> Result<()> {
             }
         }
         #[cfg(windows)]
-        Command::Run(choice) => desktop::run(choice)?,
+        active => controller::run(active)?,
         #[cfg(not(windows))]
         _ => anyhow::bail!("Se requiere Windows 10/11"),
     }

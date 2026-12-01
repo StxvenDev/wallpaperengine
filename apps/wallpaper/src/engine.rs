@@ -9,7 +9,8 @@ use std::{
 };
 use wallpaper_media::Playback;
 use wallpaper_platform::{
-    DesktopGeometry, DesktopHost, DesktopMonitor, PlatformError, window_alive,
+    DesktopGeometry, DesktopHost, DesktopMonitor, PlatformError, SystemActivity, system_activity,
+    window_alive,
 };
 use wallpaper_render::{FrameStatus, Renderer, Viewport};
 use winit::{
@@ -37,6 +38,31 @@ struct Target {
     track: usize,
     bounds: Option<DesktopGeometry>,
     viewport: Option<Viewport>,
+}
+
+#[derive(Default)]
+struct PausePolicy {
+    manual: bool,
+    fullscreen: bool,
+    battery_threshold: Option<u8>,
+    activity: SystemActivity,
+}
+
+impl PausePolicy {
+    fn blocks_animation(&self, target: &Target) -> bool {
+        target.bounds.is_some_and(|bounds| {
+            self.activity.low_battery(self.battery_threshold)
+                || (self.fullscreen && self.activity.covers(bounds))
+        })
+    }
+
+    fn pauses_track<'a>(
+        &self,
+        track: usize,
+        mut outputs: impl Iterator<Item = &'a Target>,
+    ) -> bool {
+        self.manual || !outputs.any(|out| out.track == track && !self.blocks_animation(out))
+    }
 }
 
 impl Layout {
@@ -116,6 +142,8 @@ struct Output {
     host: Option<DesktopHost>,
     schedule: FrameSchedule,
     needs_upload: bool,
+    auto_blocked: bool,
+    presented: bool,
 }
 
 impl Output {
@@ -174,11 +202,24 @@ impl Output {
             host,
             schedule,
             needs_upload: false,
+            auto_blocked: false,
+            presented: false,
         })
     }
 
     fn still_attached(&self) -> bool {
         window_alive(self.hwnd) && self.host.is_none_or(|h| h.is_attached(self.hwnd))
+    }
+
+    fn can_draw(&self) -> bool {
+        !self.auto_blocked || !self.presented
+    }
+
+    fn mark_upload(&mut self, now: Instant) {
+        self.needs_upload = true;
+        if !self.auto_blocked {
+            self.schedule.request(now);
+        }
     }
 }
 
@@ -191,9 +232,10 @@ pub(crate) struct Engine {
     startup_deadline: Option<Instant>,
     recovering: bool,
     missing: BTreeSet<String>,
-    paused: bool,
     interval: Duration,
     quality: u32,
+    pause: PausePolicy,
+    next_activity: Option<Instant>,
 }
 
 impl Engine {
@@ -229,11 +271,13 @@ impl Engine {
             startup_deadline: Some(now + STARTUP_WAIT),
             recovering: false,
             missing: BTreeSet::new(),
-            paused: false,
             interval: Duration::ZERO,
             quality: 100,
+            pause: PausePolicy::default(),
+            next_activity: None,
         };
         engine.set_limits(30, 100)?;
+        engine.set_auto_pause(true, Some(20))?;
         Ok(engine)
     }
 
@@ -256,7 +300,9 @@ impl Engine {
         let next = Instant::now() + HOST_CHECK;
         self.next_check =
             (!preview).then_some(self.startup_deadline.map_or(next, |end| next.min(end)));
-        self.set_paused(self.paused, Instant::now())
+        let now = Instant::now();
+        self.sample_activity(now);
+        self.set_paused(self.pause.manual, now)
     }
 
     fn sync_outputs(&mut self, events: &ActiveEventLoop) -> Result<()> {
@@ -317,10 +363,50 @@ impl Engine {
     }
 
     pub(crate) fn set_paused(&mut self, paused: bool, now: Instant) -> Result<()> {
-        self.paused = paused;
+        self.pause.manual = paused;
+        self.apply_pause(now)
+    }
+
+    pub(crate) fn set_auto_pause(&mut self, fullscreen: bool, threshold: Option<u8>) -> Result<()> {
+        ensure!(
+            threshold.is_none_or(|percent| percent <= 100),
+            "El umbral de batería debe estar entre 0 y 100"
+        );
+        self.pause.fullscreen = fullscreen;
+        self.pause.battery_threshold = threshold;
+        let now = Instant::now();
+        self.sample_activity(now);
+        self.apply_pause(now)
+    }
+
+    fn sample_activity(&mut self, now: Instant) {
+        if matches!(self.layout, Layout::Preview)
+            || (!self.pause.fullscreen && self.pause.battery_threshold.is_none())
+        {
+            self.next_activity = None;
+            self.pause.activity = SystemActivity::default();
+        } else if self.next_activity.is_none_or(|next| now >= next) {
+            self.pause.activity = system_activity();
+            self.next_activity = Some(now + HOST_CHECK);
+        }
+    }
+
+    fn apply_pause(&mut self, now: Instant) -> Result<()> {
+        for out in &mut self.outputs {
+            let blocked = self.pause.blocks_animation(&out.target);
+            if out.auto_blocked && !blocked {
+                // Una solicitud anterior puede haber quedado suprimida por la cobertura.
+                // El evento pasa por el mismo límite de FPS que cualquier otro dibujo.
+                out.schedule.request(now);
+                out.window.request_redraw();
+            }
+            out.auto_blocked = blocked;
+        }
         for (i, track) in self.tracks.iter_mut().enumerate() {
-            let has_output = self.outputs.iter().any(|out| out.target.track == i);
-            track.set_paused(paused || !has_output, now)?;
+            let paused = self
+                .pause
+                .pauses_track(i, self.outputs.iter().map(|out| &out.target));
+            track.set_paused(paused, now)?;
         }
         Ok(())
     }
@@ -339,8 +425,7 @@ impl Engine {
             self.quality = quality;
             let now = Instant::now();
             for out in &mut self.outputs {
-                out.needs_upload = true;
-                out.schedule.request(now);
+                out.mark_upload(now);
             }
         }
         Ok(())
@@ -364,11 +449,12 @@ impl Engine {
                 out.renderer.resize(*size);
                 out.schedule.request(Instant::now());
             }
+            WindowEvent::RedrawRequested if !out.can_draw() => {}
             WindowEvent::RedrawRequested => {
                 if !out.schedule.begin(Instant::now(), self.interval) {
                     return Ok(false);
                 }
-                if out.needs_upload {
+                if out.needs_upload && !out.auto_blocked {
                     out.renderer.update_frame_with_quality(
                         self.tracks[out.target.track].current_frame(),
                         self.quality,
@@ -376,10 +462,16 @@ impl Engine {
                     out.needs_upload = false;
                 }
                 match out.renderer.render() {
-                    Ok(FrameStatus::Retry) => out
-                        .schedule
-                        .request(Instant::now() + Duration::from_millis(80)),
-                    Ok(_) => {}
+                    Ok(FrameStatus::Retry) => {
+                        let delay = if out.auto_blocked {
+                            HOST_CHECK
+                        } else {
+                            Duration::from_millis(80)
+                        };
+                        out.schedule.request(Instant::now() + delay);
+                    }
+                    Ok(FrameStatus::Presented) => out.presented = true,
+                    Ok(FrameStatus::Suspended) => {}
                     Err(_) if !out.still_attached() => {
                         self.outputs.remove(index);
                         self.next_check = Some(Instant::now());
@@ -399,17 +491,20 @@ impl Engine {
         for (i, track) in self.tracks.iter_mut().enumerate() {
             if track.poll(now)? {
                 for out in self.outputs.iter_mut().filter(|out| out.target.track == i) {
-                    out.needs_upload = true;
-                    out.schedule.request(now);
+                    out.mark_upload(now);
                 }
             }
         }
         for out in &mut self.outputs {
-            if out.schedule.queue(now, self.interval) {
+            if out.can_draw() && out.schedule.queue(now, self.interval) {
                 out.window.request_redraw();
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn is_ready(&self) -> bool {
+        self.startup_deadline.is_none() && !self.recovering
     }
 
     pub(crate) fn deadline(&self) -> Option<Instant> {
@@ -418,6 +513,7 @@ impl Engine {
             .chain(
                 self.outputs
                     .iter()
+                    .filter(|out| out.can_draw())
                     .filter_map(|out| out.schedule.deadline(self.interval)),
             )
             .chain(self.tracks.iter().filter_map(Playback::next_deadline))
@@ -474,6 +570,57 @@ mod tests {
             })
         );
         assert_eq!(targets[0].track, targets[1].track);
+        Ok(())
+    }
+
+    #[test]
+    fn partially_covered_span_keeps_one_decoder_and_only_the_visible_output_animating() -> Result<()>
+    {
+        let left = monitor("left", -1280, 0, 1280, 1024, false);
+        let right = monitor("right", 0, 0, 1920, 1080, true);
+        let mut policy = PausePolicy {
+            fullscreen: true,
+            ..Default::default()
+        };
+        policy.activity.foreground = Some(left.bounds);
+        let outputs = Layout::Span.targets(&[left, right])?;
+        assert!(policy.blocks_animation(&outputs[0]));
+        assert!(!policy.blocks_animation(&outputs[1]));
+        assert!(!policy.pauses_track(0, outputs.iter()));
+        // Desconectar la única salida visible detiene la fuente compartida.
+        assert!(policy.pauses_track(0, outputs[..1].iter()));
+        assert!(policy.pauses_track(0, std::iter::empty()));
+        policy.activity.foreground = None;
+        assert!(!policy.pauses_track(0, outputs[..1].iter()));
+        Ok(())
+    }
+
+    #[test]
+    fn releasing_one_pause_cause_preserves_the_other_causes_and_preview_ignores_sensors()
+    -> Result<()> {
+        let monitor = monitor("primary", 0, 0, 800, 600, true);
+        let mut policy = PausePolicy {
+            manual: true,
+            fullscreen: true,
+            battery_threshold: Some(20),
+            activity: SystemActivity {
+                foreground: Some(monitor.bounds),
+                discharging_percent: Some(10),
+            },
+        };
+        let outputs = Layout::Primary.targets(&[monitor])?;
+        let preview = Layout::Preview.targets(&[])?;
+        assert!(policy.pauses_track(0, outputs.iter()));
+        assert!(policy.pauses_track(0, preview.iter()));
+        policy.manual = false;
+        assert!(policy.pauses_track(0, outputs.iter()));
+        assert!(!policy.pauses_track(0, preview.iter()));
+        policy.fullscreen = false;
+        assert!(policy.pauses_track(0, outputs.iter()));
+        policy.activity.discharging_percent = None;
+        assert!(!policy.pauses_track(0, outputs.iter()));
+        policy.manual = true;
+        assert!(policy.pauses_track(0, outputs.iter()));
         Ok(())
     }
 

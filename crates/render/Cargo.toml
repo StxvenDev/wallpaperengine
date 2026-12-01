@@ -3,5 +3,15 @@ name = "wallpaper-render"
 version.workspace = true
 edition.workspace = true
 
+[dependencies]
+anyhow.workspace = true
+image.workspace = true
+winit.workspace = true
+wgpu = "24.0"
+bytemuck = "1"
+
+[dev-dependencies]
+naga = { version = "24.0", features = ["wgsl-in"] }
+
 [lints]
 workspace = true

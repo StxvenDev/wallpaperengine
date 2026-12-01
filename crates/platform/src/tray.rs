@@ -158,7 +158,7 @@ impl TrayState {
 
     fn handle_icon(&self, wparam: WPARAM, lparam: LPARAM) {
         let event = lparam.0 as u32 & 0xffff;
-        let action = match event {
+        match event {
             WM_CONTEXTMENU | WM_RBUTTONUP if (event == WM_CONTEXTMENU) == self.version4.get() => {
                 let mut point = POINT::default();
                 if self.version4.get() {
@@ -167,17 +167,16 @@ impl TrayState {
                 } else if unsafe { GetCursorPos(&mut point) }.is_err() {
                     return;
                 }
-                self.show_menu(point).ok().flatten()
+                if let Err(error) = self.show_menu(point) {
+                    eprintln!("No se pudo abrir el menú: {error}");
+                }
             }
-            NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONDBLCLK => Some(TrayAction::Settings),
-            _ => None,
-        };
-        if let Some(action) = action {
-            (self.callback)(action);
+            NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONDBLCLK => (self.callback)(TrayAction::Settings),
+            _ => {}
         }
     }
 
-    fn show_menu(&self, point: POINT) -> Result<Option<TrayAction>> {
+    fn show_menu(&self, point: POINT) -> Result<()> {
         let menu = Menu(unsafe { CreatePopupMenu()? });
         let pause = if self.paused.get() {
             w!("Reanudar")
@@ -196,21 +195,13 @@ impl TrayState {
             AppendMenuW(menu.0, MF_SEPARATOR, 0, None)?;
             AppendMenuW(menu.0, MF_STRING, TrayAction::Exit as usize, w!("Salir"))?;
             let _ = SetForegroundWindow(hwnd);
-            let command = TrackPopupMenu(
-                menu.0,
-                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-                point.x,
-                point.y,
-                0,
-                hwnd,
-                None,
-            );
+            let _ = TrackPopupMenu(menu.0, TPM_RIGHTBUTTON, point.x, point.y, 0, hwnd, None);
             // El mensaje permite que el menú se descarte al siguiente clic fuera.
             if self.hwnd.get() == hwnd {
                 let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
                 let _ = Shell_NotifyIconW(NIM_SETFOCUS, &self.icon_data());
             }
-            Ok(TrayAction::from_command(command.0))
+            Ok(())
         }
     }
 }
@@ -230,6 +221,12 @@ unsafe extern "system" fn window_proc(
         match msg {
             msg if msg == state.taskbar_created || (msg == WM_TIMER && wparam.0 == RETRY_TIMER) => {
                 state.install_icon();
+                return LRESULT(0);
+            }
+            WM_COMMAND if lparam.0 == 0 => {
+                if let Some(action) = TrayAction::from_command((wparam.0 & 0xffff) as i32) {
+                    (state.callback)(action);
+                }
                 return LRESULT(0);
             }
             TRAY_MESSAGE => {

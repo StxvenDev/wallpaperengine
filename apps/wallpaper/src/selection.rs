@@ -20,13 +20,15 @@ pub enum Command {
 
 pub const HELP: &str = "Wallpaper Engine para Windows
 
+wallpaper                               Abrir la biblioteca y restaurar la sesión
+wallpaper --background                  Restaurar los fondos en la bandeja
 wallpaper <archivo>                     Fondo en el monitor principal
 wallpaper --preview <archivo>           Vista previa en una ventana
 wallpaper --list-monitors               Identificadores para --monitor
 wallpaper --monitor ID <archivo> ...    Un fondo por monitor (repite --monitor)
 wallpaper --span <archivo>              Una escena extendida en todos los monitores
 
-Formatos: PNG, JPEG, GIF, MP4 y WebM. Usa Ctrl+C para salir.";
+Formatos: PNG, JPEG, GIF, MP4 y WebM. Para salir, usa la bandeja o Ctrl+C en la consola.";
 
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command> {
     let mut args = args.into_iter();

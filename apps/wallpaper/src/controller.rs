@@ -263,6 +263,7 @@ impl Controller {
             None
         };
         if let Some(engine) = &mut candidate {
+            configure_engine(engine, &next)?;
             engine.set_paused(self.manual_paused, Instant::now())?;
             engine.sync(events)?;
             ensure!(
@@ -271,7 +272,29 @@ impl Controller {
             );
         }
         // Un fallo al guardar descarta solo el candidato. La escena anterior sigue siendo propiedad del controlador.
-        save_preferences(&self.config, &next, path)?;
+        let changed = self.config != next;
+        let outcome = (|| -> Result<()> {
+            if changed {
+                for engine in self
+                    .desktop
+                    .as_mut()
+                    .filter(|_| !rebuild)
+                    .into_iter()
+                    .chain(self.preview.as_mut())
+                {
+                    configure_engine(engine, &next)?;
+                }
+            }
+            save_preferences(&self.config, &next, path)
+        })();
+        if let Err(error) = outcome {
+            for engine in self.desktop.iter_mut().chain(self.preview.iter_mut()) {
+                configure_engine(engine, &self.config).context(format!(
+                    "No se pudieron restaurar los ajustes tras el error: {error:#}"
+                ))?;
+            }
+            return Err(error);
+        }
         if rebuild {
             self.desktop = candidate;
             self.active_choice = desired;
@@ -290,6 +313,7 @@ impl Controller {
             }
             Action::Preview(file) => {
                 let result = Engine::new(Choice::Preview(file)).and_then(|mut engine| {
+                    configure_engine(&mut engine, &self.config)?;
                     engine.set_paused(self.manual_paused, Instant::now())?;
                     engine.sync(events)?;
                     self.preview = Some(engine);
@@ -334,6 +358,10 @@ impl Controller {
     }
 }
 
+fn configure_engine(engine: &mut Engine, config: &Config) -> Result<()> {
+    engine.set_auto_pause(config.pause_fullscreen, config.low_battery)
+}
+
 /// Mantiene el acceso directo de Windows de acuerdo con el último JSON guardado.
 fn save_preferences(previous: &Config, next: &Config, path: &Path) -> Result<()> {
     let changed = previous.autostart != next.autostart;
@@ -357,12 +385,12 @@ impl ApplicationHandler<TrayAction> for Controller {
             return;
         }
         self.initialized = true;
-        if self.show_on_start {
-            if let Err(error) = self.show_settings(events) {
-                self.error = Some(error);
-                events.exit();
-                return;
-            }
+        if self.show_on_start
+            && let Err(error) = self.show_settings(events)
+        {
+            self.error = Some(error);
+            events.exit();
+            return;
         }
         for is_preview in [false, true] {
             let slot = if is_preview {
@@ -371,7 +399,8 @@ impl ApplicationHandler<TrayAction> for Controller {
                 &mut self.desktop
             };
             if let Some(engine) = slot
-                && let Err(error) = engine.sync(events)
+                && let Err(error) =
+                    configure_engine(engine, &self.config).and_then(|()| engine.sync(events))
             {
                 *slot = None;
                 self.report(events, error);

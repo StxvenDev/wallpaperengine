@@ -7,7 +7,8 @@ use std::{
 };
 use wallpaper_media::Playback;
 use wallpaper_platform::{
-    DesktopGeometry, DesktopHost, DesktopMonitor, PlatformError, window_alive,
+    DesktopGeometry, DesktopHost, DesktopMonitor, PlatformError, SystemActivity, system_activity,
+    window_alive,
 };
 use wallpaper_render::{FrameStatus, Renderer, Viewport};
 use winit::{
@@ -35,6 +36,31 @@ struct Target {
     track: usize,
     bounds: Option<DesktopGeometry>,
     viewport: Option<Viewport>,
+}
+
+#[derive(Default)]
+struct PausePolicy {
+    manual: bool,
+    fullscreen: bool,
+    battery_threshold: Option<u8>,
+    activity: SystemActivity,
+}
+
+impl PausePolicy {
+    fn blocks_animation(&self, target: &Target) -> bool {
+        target.bounds.is_some_and(|bounds| {
+            self.activity.low_battery(self.battery_threshold)
+                || (self.fullscreen && self.activity.covers(bounds))
+        })
+    }
+
+    fn pauses_track<'a>(
+        &self,
+        track: usize,
+        mut outputs: impl Iterator<Item = &'a Target>,
+    ) -> bool {
+        self.manual || !outputs.any(|out| out.track == track && !self.blocks_animation(out))
+    }
 }
 
 impl Layout {
@@ -113,6 +139,9 @@ struct Output {
     target: Target,
     host: Option<DesktopHost>,
     retry_draw: Option<Instant>,
+    auto_blocked: bool,
+    missed_frame: bool,
+    presented: bool,
 }
 
 impl Output {
@@ -165,11 +194,29 @@ impl Output {
             target,
             host,
             retry_draw: None,
+            auto_blocked: false,
+            missed_frame: false,
+            presented: false,
         })
     }
 
     fn still_attached(&self) -> bool {
         window_alive(self.hwnd) && self.host.is_none_or(|h| h.is_attached(self.hwnd))
+    }
+
+    fn redraw_layout(&mut self) {
+        self.presented = false;
+        self.window.request_redraw();
+    }
+
+    fn receive_frame(&mut self, frame: &image::RgbaImage) -> Result<()> {
+        if self.auto_blocked {
+            self.missed_frame = true;
+        } else {
+            self.renderer.update_frame(frame)?;
+            self.window.request_redraw();
+        }
+        Ok(())
     }
 }
 
@@ -182,7 +229,8 @@ pub(crate) struct Engine {
     startup_deadline: Option<Instant>,
     recovering: bool,
     missing: BTreeSet<String>,
-    paused: bool,
+    pause: PausePolicy,
+    next_activity: Option<Instant>,
 }
 
 impl Engine {
@@ -209,7 +257,7 @@ impl Engine {
             tracks.push(playback);
         }
         let now = Instant::now();
-        Ok(Self {
+        let mut engine = Self {
             layout,
             host: None,
             tracks,
@@ -218,8 +266,11 @@ impl Engine {
             startup_deadline: Some(now + STARTUP_WAIT),
             recovering: false,
             missing: BTreeSet::new(),
-            paused: false,
-        })
+            pause: PausePolicy::default(),
+            next_activity: None,
+        };
+        engine.set_auto_pause(true, Some(20))?;
+        Ok(engine)
     }
 
     pub(crate) fn sync(&mut self, events: &ActiveEventLoop) -> Result<()> {
@@ -241,7 +292,9 @@ impl Engine {
         let next = Instant::now() + HOST_CHECK;
         self.next_check =
             (!preview).then_some(self.startup_deadline.map_or(next, |end| next.min(end)));
-        self.set_paused(self.paused, Instant::now())
+        let now = Instant::now();
+        self.sample_activity(now);
+        self.set_paused(self.pause.manual, now)
     }
 
     fn sync_outputs(&mut self, events: &ActiveEventLoop) -> Result<()> {
@@ -290,7 +343,7 @@ impl Engine {
                 if out.target.viewport != target.viewport {
                     out.renderer.set_viewport(target.viewport);
                     out.target.viewport = target.viewport;
-                    out.window.request_redraw();
+                    out.redraw_layout();
                 }
             } else {
                 let playback = &self.tracks[target.track];
@@ -302,10 +355,60 @@ impl Engine {
     }
 
     pub(crate) fn set_paused(&mut self, paused: bool, now: Instant) -> Result<()> {
-        self.paused = paused;
+        self.pause.manual = paused;
+        self.apply_pause(now)
+    }
+
+    pub(crate) fn set_auto_pause(&mut self, fullscreen: bool, threshold: Option<u8>) -> Result<()> {
+        ensure!(
+            threshold.is_none_or(|percent| percent <= 100),
+            "El umbral de batería debe estar entre 0 y 100"
+        );
+        self.pause.fullscreen = fullscreen;
+        self.pause.battery_threshold = threshold;
+        let now = Instant::now();
+        self.sample_activity(now);
+        self.apply_pause(now)
+    }
+
+    fn sample_activity(&mut self, now: Instant) {
+        if matches!(self.layout, Layout::Preview)
+            || (!self.pause.fullscreen && self.pause.battery_threshold.is_none())
+        {
+            self.next_activity = None;
+            self.pause.activity = SystemActivity::default();
+        } else if self.next_activity.is_none_or(|next| now >= next) {
+            self.pause.activity = system_activity();
+            self.next_activity = Some(now + HOST_CHECK);
+        }
+    }
+
+    fn apply_pause(&mut self, now: Instant) -> Result<()> {
+        for out in &mut self.outputs {
+            let blocked = self.pause.blocks_animation(&out.target);
+            if out.auto_blocked != blocked {
+                if blocked {
+                    out.retry_draw = out
+                        .retry_draw
+                        .filter(|_| !out.presented)
+                        .map(|_| now + HOST_CHECK);
+                } else {
+                    // Solo una fuente que avanzó en otras salidas necesita una nueva textura.
+                    if out.missed_frame {
+                        out.renderer
+                            .update_frame(self.tracks[out.target.track].current_frame())?;
+                        out.missed_frame = false;
+                    }
+                    out.window.request_redraw();
+                }
+                out.auto_blocked = blocked;
+            }
+        }
         for (i, track) in self.tracks.iter_mut().enumerate() {
-            let has_output = self.outputs.iter().any(|out| out.target.track == i);
-            track.set_paused(paused || !has_output, now)?;
+            let paused = self
+                .pause
+                .pauses_track(i, self.outputs.iter().map(|out| &out.target));
+            track.set_paused(paused, now)?;
         }
         Ok(())
     }
@@ -326,13 +429,22 @@ impl Engine {
             }
             WindowEvent::Resized(size) => {
                 out.renderer.resize(*size);
-                out.window.request_redraw();
+                out.redraw_layout();
             }
+            WindowEvent::RedrawRequested if out.auto_blocked && out.presented => {}
             WindowEvent::RedrawRequested => match out.renderer.render() {
                 Ok(FrameStatus::Retry) => {
-                    out.retry_draw = Some(Instant::now() + Duration::from_millis(80))
+                    let delay = if out.auto_blocked {
+                        HOST_CHECK
+                    } else {
+                        Duration::from_millis(80)
+                    };
+                    out.retry_draw = Some(Instant::now() + delay);
                 }
-                Ok(_) => out.retry_draw = None,
+                Ok(status) => {
+                    out.presented = status == FrameStatus::Presented;
+                    out.retry_draw = None;
+                }
                 Err(_) if !out.still_attached() => {
                     self.outputs.remove(index);
                     self.next_check = Some(Instant::now());
@@ -351,8 +463,7 @@ impl Engine {
         for (i, track) in self.tracks.iter_mut().enumerate() {
             if track.poll(now)? {
                 for out in self.outputs.iter_mut().filter(|out| out.target.track == i) {
-                    out.renderer.update_frame(track.current_frame())?;
-                    out.window.request_redraw();
+                    out.receive_frame(track.current_frame())?;
                 }
             }
         }
@@ -427,6 +538,57 @@ mod tests {
             })
         );
         assert_eq!(targets[0].track, targets[1].track);
+        Ok(())
+    }
+
+    #[test]
+    fn partially_covered_span_keeps_one_decoder_and_only_the_visible_output_animating() -> Result<()>
+    {
+        let left = monitor("left", -1280, 0, 1280, 1024, false);
+        let right = monitor("right", 0, 0, 1920, 1080, true);
+        let mut policy = PausePolicy {
+            fullscreen: true,
+            ..Default::default()
+        };
+        policy.activity.foreground = Some(left.bounds);
+        let outputs = Layout::Span.targets(&[left, right])?;
+        assert!(policy.blocks_animation(&outputs[0]));
+        assert!(!policy.blocks_animation(&outputs[1]));
+        assert!(!policy.pauses_track(0, outputs.iter()));
+        // Desconectar la única salida visible detiene la fuente compartida.
+        assert!(policy.pauses_track(0, outputs[..1].iter()));
+        assert!(policy.pauses_track(0, std::iter::empty()));
+        policy.activity.foreground = None;
+        assert!(!policy.pauses_track(0, outputs[..1].iter()));
+        Ok(())
+    }
+
+    #[test]
+    fn releasing_one_pause_cause_preserves_the_other_causes_and_preview_ignores_sensors()
+    -> Result<()> {
+        let monitor = monitor("primary", 0, 0, 800, 600, true);
+        let mut policy = PausePolicy {
+            manual: true,
+            fullscreen: true,
+            battery_threshold: Some(20),
+            activity: SystemActivity {
+                foreground: Some(monitor.bounds),
+                discharging_percent: Some(10),
+            },
+        };
+        let outputs = Layout::Primary.targets(&[monitor])?;
+        let preview = Layout::Preview.targets(&[])?;
+        assert!(policy.pauses_track(0, outputs.iter()));
+        assert!(policy.pauses_track(0, preview.iter()));
+        policy.manual = false;
+        assert!(policy.pauses_track(0, outputs.iter()));
+        assert!(!policy.pauses_track(0, preview.iter()));
+        policy.fullscreen = false;
+        assert!(policy.pauses_track(0, outputs.iter()));
+        policy.activity.discharging_percent = None;
+        assert!(!policy.pauses_track(0, outputs.iter()));
+        policy.manual = true;
+        assert!(policy.pauses_track(0, outputs.iter()));
         Ok(())
     }
 

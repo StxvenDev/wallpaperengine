@@ -1,5 +1,10 @@
 //! Integración con el escritorio del sistema operativo.
 
+mod activity;
+pub use activity::SystemActivity;
+#[cfg(windows)]
+pub use activity::system_activity;
+
 #[cfg(windows)]
 mod tray;
 #[cfg(windows)]

@@ -47,6 +47,12 @@ impl DesktopGeometry {
     }
 }
 
+/// Enumera las pantallas conectadas sin enviar mensajes a Explorer.
+#[cfg(windows)]
+pub fn enumerate_monitors() -> Result<Vec<DesktopMonitor>, PlatformError> {
+    monitors::enumerate()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

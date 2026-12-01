@@ -1,5 +1,8 @@
 //! Presentación y composición de los fondos.
 
+mod viewport;
+pub use viewport::Viewport;
+
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
@@ -22,6 +25,7 @@ pub struct Renderer {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     configured: bool,
+    viewport: Option<Viewport>,
     pipeline: wgpu::RenderPipeline,
     texture: wgpu::Texture,
     sampler: wgpu::Sampler,
@@ -95,6 +99,7 @@ impl Renderer {
             queue,
             config,
             configured: false,
+            viewport: None,
             pipeline,
             texture,
             sampler,
@@ -125,13 +130,26 @@ impl Renderer {
         Ok(())
     }
 
+    /// Limita el dibujo a la región de esta pantalla en el escritorio virtual.
+    pub fn set_viewport(&mut self, viewport: Option<Viewport>) {
+        self.viewport = viewport;
+        if self.configured {
+            self.write_crop();
+        }
+    }
+
     fn write_crop(&self) {
         let image = (self.texture.width(), self.texture.height());
-        let viewport = (self.config.width, self.config.height);
+        let size = (self.config.width, self.config.height);
+        let viewport = self.viewport.unwrap_or(Viewport {
+            canvas: size,
+            origin: (0, 0),
+            extent: size,
+        });
         self.queue.write_buffer(
             &self.crop,
             0,
-            bytemuck::bytes_of(&visible_fraction(image, viewport)),
+            bytemuck::bytes_of(&viewport.transform(image)),
         );
     }
 

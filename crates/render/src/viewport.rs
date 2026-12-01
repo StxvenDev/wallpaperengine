@@ -28,8 +28,16 @@ mod tests {
 
     #[test]
     fn adjacent_outputs_share_one_texture_boundary() {
-        let left = Viewport { canvas: (400, 100), origin: (0, 0), extent: (100, 100) };
-        let right = Viewport { origin: (100,0), extent: (300,100), ..left };
+        let left = Viewport {
+            canvas: (400, 100),
+            origin: (0, 0),
+            extent: (100, 100),
+        };
+        let right = Viewport {
+            origin: (100, 0),
+            extent: (300, 100),
+            ..left
+        };
         let a = left.transform((800, 100));
         let b = right.transform((800, 100));
         assert_eq!(a[2] + a[0] / 2.0, b[2] - b[0] / 2.0);

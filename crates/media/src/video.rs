@@ -40,9 +40,14 @@ impl VideoPlayback {
             .wait_on_eos(false)
             .enable_last_sample(false)
             .build();
+        // playbin puede sondear una salida del sistema incluso con la bandera de solo vídeo.
+        let audio_sink = gst::ElementFactory::make("fakesink")
+            .build()
+            .map_err(video_error)?;
         let player = gst::ElementFactory::make("playbin")
             .property("uri", uri.as_str())
             .property_from_str("flags", "video")
+            .property("audio-sink", &audio_sink)
             .property("video-sink", &sink)
             .build()
             .map_err(video_error)?;
@@ -176,4 +181,27 @@ fn copy_frame(sample: &gst::Sample) -> Result<(RgbaImage, Duration), MediaError>
         image,
         interval.clamp(Duration::from_millis(1), Duration::from_secs(60)),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opens_video_with_a_device_free_audio_sink() -> Result<(), MediaError> {
+        let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample-h264.mp4");
+        let (playback, frame, _) = VideoPlayback::open(&clip)?;
+        assert_eq!(frame.dimensions(), (64, 48));
+        let audio_sink = playback
+            .player
+            .property::<Option<gst::Element>>("audio-sink");
+        assert_eq!(
+            audio_sink
+                .and_then(|sink| sink.factory())
+                .map(|factory| factory.name()),
+            Some("fakesink".into()),
+            "playbin debe descartar el audio sin seleccionar una salida del sistema"
+        );
+        Ok(())
+    }
 }

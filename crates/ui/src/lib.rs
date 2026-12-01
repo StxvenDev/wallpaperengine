@@ -2,7 +2,11 @@
 
 mod graphics;
 mod library;
+mod picker;
 mod thumbnail;
+
+#[cfg(windows)]
+pub use picker::windows::{PICKER_ARGUMENT, run_picker};
 
 use anyhow::Result;
 use egui_wgpu::wgpu;
@@ -30,7 +34,7 @@ pub struct Settings {
     graphics: Graphics,
     editor: Editor,
     thumbnail: Thumbnail,
-    picker: Option<mpsc::Receiver<Vec<PathBuf>>>,
+    picker: Option<picker::Picker>,
     surface_retry: bool,
     repaint: mpsc::Sender<Instant>,
 }
@@ -138,14 +142,20 @@ impl Settings {
     }
 
     pub fn draw(&mut self) -> Result<Vec<Action>> {
-        if let Some(receiver) = &self.picker {
-            match receiver.try_recv() {
+        if let Some(result) = self.picker.as_ref().and_then(picker::Picker::poll) {
+            self.picker = None;
+            // Si el diálogo modal terminó de forma anormal, Windows puede dejar deshabilitado al propietario.
+            #[cfg(windows)]
+            winit::platform::windows::WindowExtWindows::set_enable(self.window.as_ref(), true);
+            match result {
+                Ok(files) if files.is_empty() => self.editor.status = "Selección cancelada.".into(),
                 Ok(files) => {
                     self.editor.add_files(files);
-                    self.picker = None;
+                    self.editor.status.clear();
                 }
-                Err(mpsc::TryRecvError::Disconnected) => self.picker = None,
-                Err(mpsc::TryRecvError::Empty) => {}
+                Err(error) => {
+                    self.editor.status = format!("No se pudieron añadir los fondos. {error:#}")
+                }
             }
         }
         let size = self.window.inner_size();
@@ -205,24 +215,10 @@ impl Settings {
             output.pixels_per_point,
         );
         if pick && self.picker.is_none() {
-            let (sender, receiver) = mpsc::channel();
-            let window = self.window.clone();
-            std::thread::spawn(move || {
-                let files = rfd::FileDialog::new()
-                    .set_parent(window.as_ref())
-                    .set_title("Añadir fondos a la biblioteca")
-                    .add_filter(
-                        "Fondos",
-                        &[
-                            "png", "jpg", "jpeg", "gif", "mp4", "m4v", "webm", "mkv", "mov",
-                        ],
-                    )
-                    .pick_files()
-                    .unwrap_or_default();
-                let _ = sender.send(files);
-                window.request_redraw();
-            });
-            self.picker = Some(receiver);
+            match picker::Picker::open(&self.window) {
+                Ok(picker) => self.picker = Some(picker),
+                Err(error) => self.set_status(format!("No se pudo abrir el selector. {error:#}")),
+            }
         }
         Ok(actions)
     }

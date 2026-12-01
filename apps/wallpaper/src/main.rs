@@ -11,7 +11,13 @@ use selection::{Command, HELP};
 
 fn main() -> Result<()> {
     #[cfg(windows)]
-    wallpaper_platform::attach_parent_console();
+    {
+        let mut args = std::env::args_os().skip(1);
+        if args.next().as_deref() == Some(std::ffi::OsStr::new(wallpaper_ui::PICKER_ARGUMENT)) {
+            return wallpaper_ui::run_picker(args);
+        }
+        wallpaper_platform::attach_parent_console();
+    }
     let result = run();
     #[cfg(windows)]
     if let Err(error) = &result

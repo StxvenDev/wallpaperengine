@@ -24,6 +24,8 @@ pub enum MediaError {
     Decode(#[from] image::ImageError),
     #[error("El GIF carece de fotogramas")]
     EmptyGif,
+    #[error("El decodificador de GIF se detuvo inesperadamente")]
+    GifWorkerStopped,
     #[cfg(windows)]
     #[error("Error al reproducir el vídeo: {0}")]
     Video(String),
@@ -54,9 +56,8 @@ impl Playback {
                 (Source::Still, decode(ImageReader::new(input))?, None)
             }
             Some(ImageFormat::Gif) => {
-                let mut gif = gif::GifPlayback::new(path, input)?;
-                let (frame, delay) = gif.next_frame()?;
-                (Source::Gif(gif), frame, Some(delay))
+                let (gif, first) = gif::GifPlayback::open(path, input)?;
+                (Source::Gif(gif), first.image, Some(first.delay))
             }
             #[cfg(windows)]
             _ if header.get(4..8) == Some(b"ftyp")
@@ -91,11 +92,14 @@ impl Playback {
         match &mut self.source {
             Source::Still => Ok(false),
             Source::Gif(gif) => {
-                let (frame, delay) = gif.next_frame()?;
-                self.current = frame;
+                let Some((due, frame)) = gif.poll_frame(due)? else {
+                    self.deadline = Some(now + Duration::from_millis(3));
+                    return Ok(false);
+                };
+                self.current = frame.image;
                 // Compensa el retraso normal del event loop, sin acumular una ráfaga tras suspensión.
-                let next = due + delay;
-                self.deadline = Some(if next > now { next } else { now + delay });
+                let next = due + frame.delay;
+                self.deadline = Some(if next > now { next } else { now + frame.delay });
                 Ok(true)
             }
             #[cfg(windows)]
@@ -126,6 +130,11 @@ impl Playback {
                 .map(|t| t.saturating_duration_since(now));
         } else {
             self.deadline = self.paused_for.take().map(|delay| now + delay);
+            if let Source::Gif(gif) = &mut self.source
+                && let Some(deadline) = self.deadline
+            {
+                gif.resume_at(deadline);
+            }
         }
         Ok(())
     }
@@ -149,6 +158,12 @@ mod tests {
     use super::*;
     use image::{DynamicImage, Rgba};
     use std::io::Cursor;
+
+    #[test]
+    fn playback_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<Playback>();
+    }
 
     #[test]
     fn preserves_png_pixels_and_alpha() -> Result<(), Box<dyn std::error::Error>> {
@@ -183,7 +198,26 @@ mod tests {
                 ))?;
             }
         }
-        let mut playback = Playback::open(&path)?;
+        fn wait_for_frame(
+            playback: &mut Playback,
+            mut now: Instant,
+        ) -> Result<Instant, Box<dyn std::error::Error>> {
+            let timeout = Instant::now() + Duration::from_secs(5);
+            while !playback.poll(now)? {
+                if Instant::now() >= timeout {
+                    return Err("el GIF no entregó su cuadro".into());
+                }
+                now = playback
+                    .next_deadline()
+                    .ok_or("sin plazo mientras se decodifica el GIF")?;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(now)
+        }
+        let load_path = path.clone();
+        let mut playback = std::thread::spawn(move || Playback::open(&load_path))
+            .join()
+            .map_err(|_| "falló la preparación del GIF en el hilo de carga")??;
         let first = playback.next_deadline().ok_or("sin plazo de GIF")?;
         assert_eq!(playback.current_frame()[(0, 0)], Rgba([255, 0, 0, 255]));
         assert!(!playback.poll(first - Duration::from_millis(1))?);
@@ -194,11 +228,16 @@ mod tests {
         playback.set_paused(false, resume)?;
         let second = resume + Duration::from_millis(20);
         assert_eq!(playback.next_deadline(), Some(second));
-        assert!(playback.poll(second)?);
+        let ready = wait_for_frame(&mut playback, second)?;
         assert_eq!(playback.current_frame()[(0, 0)], Rgba([0, 255, 0, 255]));
-        let restart = second + Duration::from_millis(130);
+        let duration = Duration::from_millis(130);
+        let restart = if second + duration > ready {
+            second + duration
+        } else {
+            ready + duration
+        };
         assert_eq!(playback.next_deadline(), Some(restart));
-        assert!(playback.poll(restart)?);
+        wait_for_frame(&mut playback, restart)?;
         assert_eq!(playback.current_frame()[(0, 0)], Rgba([255, 0, 0, 255]));
         drop(playback);
         std::fs::remove_file(path)?;
